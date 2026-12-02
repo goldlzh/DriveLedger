@@ -58,10 +58,17 @@ public sealed record Options(string Mode, string DataDir, string? FixtureRoot, s
 public static class Viewer
 {
     public static ReportSnapshot? Read(string directory, DateTimeOffset from, DateTimeOffset to, string? folder = null)
+        => ReadStore(directory, store => store.QueryReport(from, to, folder));
+    internal static ReportSnapshot? ReadDashboard(string directory, DateTimeOffset from, DateTimeOffset to,
+        string? folder, bool loadFiles, DiskCandle? source) =>
+        ReadStore(directory, store => store.QueryDashboard(from, to, folder, loadFiles, source?.Start, source?.End));
+    internal static ReportSources? ReadSources(string directory, DateTimeOffset from, DateTimeOffset to, string? folder, bool loadFiles) =>
+        ReadStore(directory, store => store.QueryDashboardSources(from, to, folder, loadFiles));
+    static T? ReadStore<T>(string directory, Func<MonitorStore, T> query) where T : class
     {
         var path = Path.Combine(Options.Full(directory), "ledger.db");
         if (!File.Exists(path)) return null;
-        try { return new MonitorStore(path, readOnly: true).QueryReport(from, to, folder); }
+        try { return query(new MonitorStore(path, readOnly: true)); }
         catch (Microsoft.Data.Sqlite.SqliteException error) when (error.SqliteErrorCode is 14 or 8)
         {
             throw new IOException("无法只读打开历史。若 WAL/SHM 辅助文件缺失，请启动采集服务以恢复辅助文件；查看器不会创建文件或申请写入权限。", error);
@@ -69,8 +76,13 @@ public static class Viewer
     }
     public static string Export(ReportSnapshot report)
     {
-        var csv = new StringBuilder();
-        void Row(params object?[] values) => csv.AppendLine(Accounting.CsvRow(values));
+        using var csv = new StringWriter();
+        Export(report, csv);
+        return csv.ToString();
+    }
+    internal static void Export(ReportSnapshot report, TextWriter csv)
+    {
+        void Row(params object?[] values) => csv.WriteLine(Accounting.CsvRow(values));
         Row("类型", "路径/指标", "观测时刻", "上次观测", "新增字节", "释放字节", "迁入/迁移字节", "迁出字节", "分配字节", "逻辑字节", "其他链接");
         Row("整盘", "磁盘净变化", report.FirstObservation?.At.ToString("O"), report.LastObservation?.At.ToString("O"), report.DiskDeltaBytes?.ToString() ?? "未知");
         Row("整盘", "已归因净变化", report.From.ToString("O"), report.To.ToString("O"), report.NetBytes);
@@ -79,7 +91,6 @@ public static class Viewer
         foreach (var f in report.Files) Row(Kind(f.Kind), f.Path ?? f.OldPath ?? "路径未解析", f.At.ToString("O"), f.PreviousObservedAt?.ToString("O"), f.AddedBytes, f.ReleasedBytes, f.MigratedBytes, null, f.AllocatedBytes, f.LogicalBytes, string.Join(" | ", f.Paths ?? []));
         foreach (var note in report.CoverageNotes) Row("覆盖说明", note.Message, note.Start.ToString("O"), note.End?.ToString("O"));
         Row("明细覆盖", report.FileDetailsComplete ? "所选窗口明细保留完整" : "部分明细已过30天保留期");
-        return csv.ToString();
     }
     public static string Kind(string kind) => kind switch { "created" => "新增文件", "deleted" => "删除释放", "migration" => "路径迁移", "creation-confirmed" => "创建证据补齐", "observed" => "已有文件变化", _ => kind };
 }

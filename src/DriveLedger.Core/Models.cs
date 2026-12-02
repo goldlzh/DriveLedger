@@ -14,6 +14,7 @@ public sealed record FolderChange(string Path, long AddedBytes, long ReleasedByt
 public sealed record FileChange(string FileId, string? OldPath, string? Path, DateTimeOffset At,
     long AddedBytes, long ReleasedBytes, long MigratedBytes, long? AllocatedBytes, long? LogicalBytes, string Kind,
     IReadOnlyList<string>? Paths = null, DateTimeOffset? PreviousObservedAt = null);
+public sealed record ReportSources(IReadOnlyList<FolderChange> Folders, IReadOnlyList<FileChange> Files);
 public sealed record ReportSnapshot(DateTimeOffset From, DateTimeOffset To,
     DiskSample? FirstObservation, DiskSample? LastObservation, long? DiskDeltaBytes,
     long AddedBytes, long ReleasedBytes, IReadOnlyList<FolderChange> Folders,

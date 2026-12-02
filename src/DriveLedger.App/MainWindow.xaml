@@ -3,7 +3,7 @@
   <Style TargetType="Button"><Setter Property="Padding" Value="13,7"/><Setter Property="Margin" Value="0,0,8,0"/></Style>
   <Style TargetType="DataGrid"><Setter Property="AutoGenerateColumns" Value="False"/><Setter Property="IsReadOnly" Value="True"/><Setter Property="CanUserAddRows" Value="False"/><Setter Property="RowHeight" Value="30"/><Setter Property="EnableRowVirtualization" Value="True"/><Setter Property="EnableColumnVirtualization" Value="True"/><Setter Property="VirtualizingPanel.IsVirtualizing" Value="True"/><Setter Property="VirtualizingPanel.VirtualizationMode" Value="Recycling"/><Setter Property="GridLinesVisibility" Value="Horizontal"/><Setter Property="HeadersVisibility" Value="Column"/></Style>
  </Window.Resources>
- <Grid Margin="22"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="135"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+ <Grid Margin="22"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="205"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
  <DockPanel><TextBlock Text="C盘空间账本" FontSize="26" FontWeight="SemiBold"/><TextBlock Text="每日新增占用 · 实际分配空间" Foreground="#586575" VerticalAlignment="Center" Margin="20,0,0,0"/></DockPanel>
  <StackPanel Grid.Row="1" Margin="0,14,0,12">
   <WrapPanel><TextBlock Text="起始日期" VerticalAlignment="Center" Margin="0,0,8,0"/><DatePicker x:Name="FromDate" Width="145"/><TextBlock Text="至" Margin="12,0" VerticalAlignment="Center"/><DatePicker x:Name="ToDate" Width="145" Margin="0,0,15,0"/><Button Content="查询 / 刷新" Click="RefreshClick"/><Button Content="今天" Click="TodayClick"/><Button Content="近7天" Click="WeekClick"/><Button Content="导出 CSV" Click="ExportClick"/></WrapPanel>
@@ -16,10 +16,21 @@
   <StackPanel><TextBlock Text="尚未归因差额" Foreground="#586575"/><TextBlock x:Name="UnknownTotal" FontSize="23" FontWeight="SemiBold" Margin="0,5,0,0"/></StackPanel>
   <StackPanel><TextBlock Text="文件增加 / 释放" Foreground="#586575"/><TextBlock x:Name="GrossTotal" FontSize="18" Margin="0,8,0,0"/></StackPanel>
  </UniformGrid></Border>
- <Border Grid.Row="3" Background="White" Padding="12" Margin="0,10"><Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions><TextBlock x:Name="TrendLabel" Text="整盘已用空间趋势（缺口处断开）" Foreground="#586575"/><Canvas Grid.Row="1" x:Name="Trend" ClipToBounds="True" SizeChanged="TrendSizeChanged"/></Grid></Border>
- <TabControl Grid.Row="4">
-  <TabItem Header="目录增长排行"><Grid Margin="10"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-   <DockPanel Margin="0,0,0,10"><Button Content="整盘目录" Click="RootClick"/><TextBlock x:Name="FolderText" Text="双击目录下钻。目录包含子目录，不可累加；净变化含迁移。" TextWrapping="Wrap" VerticalAlignment="Center"/></DockPanel>
+ <Border Grid.Row="3" Background="White" Padding="12" Margin="0,10" CornerRadius="5"><Grid>
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <DockPanel><StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+   <TextBlock Text="● 增加" Foreground="#A43A32" Margin="12,0"/><TextBlock Text="● 释放" Foreground="#08776B"/>
+  </StackPanel><TextBlock x:Name="TrendLabel" Text="整盘已用空间" FontWeight="SemiBold" Foreground="#304860"/></DockPanel>
+  <Canvas Grid.Row="1" x:Name="Trend" Background="Transparent" ClipToBounds="True" SizeChanged="TrendSizeChanged" MouseLeave="TrendMouseLeave"/>
+  <TextBlock Grid.Row="2" x:Name="TrendHint" Foreground="#586575" Text="悬停查看增减，点击锁定下方来源"/>
+ </Grid></Border>
+ <DockPanel Grid.Row="4" Margin="0,0,0,8">
+  <Button x:Name="WholeRange" Content="查看整个区间" Click="WholeRangeClick" DockPanel.Dock="Right" Margin="8,0,0,0" IsEnabled="False"/>
+  <TextBlock x:Name="SourceHeading" Text="变化来源 · 整个查询区间" FontSize="15" FontWeight="SemiBold" Foreground="#304860" VerticalAlignment="Center" TextWrapping="Wrap"/>
+ </DockPanel>
+ <TabControl Grid.Row="5" x:Name="Sources" SelectionChanged="SourceTabChanged">
+  <TabItem Header="目录汇总"><Grid Margin="10"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+   <DockPanel Margin="0,0,0,10"><Button Content="整盘目录" Click="RootClick"/><Button x:Name="ParentFolder" Content="上一级" Click="ParentClick" IsEnabled="False"/><TextBlock x:Name="FolderText" Text="双击进入目录，查看直属子目录和文件。" TextWrapping="Wrap" VerticalAlignment="Center"/></DockPanel>
    <DataGrid Grid.Row="1" x:Name="Folders" MouseDoubleClick="DrillClick"><DataGrid.Columns>
     <DataGridTextColumn Header="目录（双击查看）" Binding="{Binding Path}" Width="*" MinWidth="280"/><DataGridTextColumn Header="净变化" Binding="{Binding Net}" SortMemberPath="NetBytes" Width="105"/><DataGridTextColumn Header="增加" Binding="{Binding Added}" SortMemberPath="AddedBytes" Width="100"/><DataGridTextColumn Header="释放" Binding="{Binding Released}" SortMemberPath="ReleasedBytes" Width="100"/><DataGridTextColumn Header="迁入" Binding="{Binding In}" SortMemberPath="InBytes" Width="100"/><DataGridTextColumn Header="迁出" Binding="{Binding Out}" SortMemberPath="OutBytes" Width="100"/>
    </DataGrid.Columns></DataGrid>
@@ -33,6 +44,6 @@
   </Grid></TabItem>
   <TabItem Header="覆盖与缺口"><TextBox x:Name="Coverage" Margin="12" IsReadOnly="True" TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" BorderThickness="0"/></TabItem>
  </TabControl>
- <DockPanel Grid.Row="5" Margin="0,12,0,0"><StackPanel Orientation="Horizontal"><Button Content="暂停采集" Click="PauseClick"/><Button Content="恢复采集" Click="ResumeClick"/><Button Content="手动核对" Click="ScanClick"/></StackPanel><TextBlock Text="关闭窗口后保留托盘；后台服务独立运行。" Foreground="#586575" VerticalAlignment="Center" HorizontalAlignment="Right"/></DockPanel>
+ <DockPanel Grid.Row="6" Margin="0,12,0,0"><StackPanel Orientation="Horizontal"><Button Content="暂停采集" Click="PauseClick"/><Button Content="恢复采集" Click="ResumeClick"/><Button Content="手动核对" Click="ScanClick"/></StackPanel><TextBlock Text="关闭窗口后保留托盘；后台服务独立运行。" Foreground="#586575" VerticalAlignment="Center" HorizontalAlignment="Right"/></DockPanel>
  </Grid>
 </Window>
