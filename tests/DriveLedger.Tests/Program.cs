@@ -7,6 +7,64 @@ FileObservation F(string id, long? size, params string[] paths) => new(id, paths
 ReportSnapshot Report(MonitorStore s) => s.QueryReport(start, start.AddDays(100));
 void Eq<T>(T expected, T actual) { if (!EqualityComparer<T>.Default.Equals(expected, actual)) throw new Exception($"expected {expected}, got {actual}"); }
 void Baseline(MonitorStore s) => s.ApplyBatch([F("A", 100, @"C:\old\a")], [], start, baseline: true, scanId: "base");
+tests.Add(("dashboard loads immediate directory totals and only requested direct file details", s =>
+{
+    s.ApplyBatch([F("a", 200, @"C:\数据\直读.bin"), F("b", 300, @"C:\数据\子目录\内部.bin"),
+        F("c", 400, @"C:\另一个\目录\其他.bin"), F("d", 500, @"C:\根目录.bin")], [], start.AddMinutes(1));
+    s.ApplyBatch([F("a", 260, @"C:\数据\直读.bin"), F("b", 330, @"C:\数据\子目录\内部.bin")], [], start.AddMinutes(2));
+    s.AddCoverageGap("metadata-unavailable", "first", start.AddMinutes(1));
+    s.AddCoverageGap("metadata-unavailable", "second", start.AddMinutes(2));
+    var root = s.QueryDashboard(start, start.AddMinutes(3));
+    Eq(2, root.Folders.Count);
+    Eq(990L, root.Folders.Sum(x => x.AddedBytes));
+    Eq(1490L, root.AddedBytes);
+    Eq(0, root.Files.Count);
+    Eq(1, root.CoverageNotes.Count(n => n.Code == "metadata-unavailable"));
+    var folder = s.QueryDashboard(start, start.AddMinutes(3), @"C:\数据", loadFiles: true,
+        sourceFrom: start.AddMinutes(1), sourceTo: start.AddMinutes(2));
+    Eq(@"C:\数据\子目录", folder.Folders.Single().Path);
+    Eq(30L, folder.Folders.Single().AddedBytes);
+    Eq(@"C:\数据\直读.bin", folder.Files.Single().Path);
+    Eq(60L, folder.Files.Single().AddedBytes);
+    var selected = s.QueryDashboardSources(start.AddMinutes(1), start.AddMinutes(2), @"C:\数据", true);
+    Eq(folder.Files.Single().At, selected.Files.Single().At);
+    Eq(folder.Folders.Single(), selected.Folders.Single());
+    Eq(1490L, folder.AddedBytes);
+    Eq(@"C:\根目录.bin", s.QueryDashboard(start, start.AddMinutes(3), loadFiles: true).Files.Single().Path);
+    Eq(6, s.QueryReport(start, start.AddMinutes(3)).Files.Count);
+}));
+tests.Add(("dashboard limits direct events after ranking and preserves full export data", s =>
+{
+    var files = Enumerable.Range(1, MonitorStore.DashboardFileLimit + 10)
+        .Select(i => F($"file-{i}", i, $@"C:\目录\file-{i}.bin")).ToArray();
+    s.ApplyBatch(files, [], start.AddMinutes(1));
+    var dashboard = s.QueryDashboard(start, start.AddMinutes(2), @"c:\目录", loadFiles: true);
+    Eq(MonitorStore.DashboardFileLimit, dashboard.Files.Count);
+    Eq((long)files.Length, dashboard.Files[0].AddedBytes);
+    Eq(11L, dashboard.Files[^1].AddedBytes);
+    Eq(files.Length, s.QueryReport(start, start.AddMinutes(2), @"C:\目录").Files.Count);
+}));
+tests.Add(("disk candles preserve open high low close and exclude gaps and different volumes", _ =>
+{
+    var observations = new[]
+    {
+        new DiskSample(start,"A",1000,900),
+        new DiskSample(start.AddMinutes(1),"A",1000,850),
+        new DiskSample(start.AddMinutes(2),"A",1000,875),
+        new DiskSample(start.AddMinutes(5),"A",1000,800),
+        new DiskSample(start.AddMinutes(6),"A",1000,820),
+        new DiskSample(start.AddMinutes(7),"B",2000,1600),
+        new DiskSample(start.AddMinutes(8),"B",2000,1550)
+    };
+    var candles = DiskTrend.Build(observations, TimeSpan.FromMinutes(15));
+    Eq(3, candles.Count);
+    Eq((100L, 150L, 100L, 125L, 50L, 25L),
+        (candles[0].Open, candles[0].High, candles[0].Low, candles[0].Close, candles[0].AddedBytes, candles[0].ReleasedBytes));
+    Eq(start.AddMinutes(5), candles[1].Start);
+    Eq(20L, candles[1].ReleasedBytes);
+    Eq(50L, candles[2].AddedBytes);
+    Eq(0, DiskTrend.Build(observations.Take(1), TimeSpan.FromMinutes(15)).Count);
+}));
 foreach (var (total, free, expected) in new[] { (1500L,900L,0L), (1500L,850L,50L), (800L,200L,0L), (800L,250L,-50L) })
     tests.Add(($"capacity change {total}/{free} uses occupied bytes and honest residual", s => {
         Baseline(s);

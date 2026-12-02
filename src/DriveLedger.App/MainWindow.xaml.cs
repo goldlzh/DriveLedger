@@ -8,7 +8,6 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Shapes;
 using System.Windows.Threading;
 using DriveLedger.Core;
 using DriveLedger.Windows;
@@ -22,6 +21,9 @@ public partial class MainWindow : Window
     readonly Forms.NotifyIcon tray;
     readonly DispatcherTimer timer;
     ReportSnapshot? report;
+    (DateTimeOffset From, DateTimeOffset To)? requestedWindow;
+    DiskCandle? selectedCandle;
+    string? displayedFolder;
     string? folder;
     bool exiting;
     int requestVersion;
@@ -37,42 +39,84 @@ public partial class MainWindow : Window
         menu.Items.Add("退出查看器（采集服务继续）", null, (_, _) => Dispatcher.Invoke(() => { exiting = true; Close(); }));
         tray.ContextMenuStrip = menu;
         tray.DoubleClick += (_, _) => Dispatcher.Invoke(Open);
-        Closing += (_, e) => { if (!exiting) { e.Cancel = true; Hide(); } };
+        Closing += (_, e) =>
+        {
+            if (exiting) return;
+            e.Cancel = true;
+            Hide();
+            requestVersion++;
+            ClearReport();
+        };
         timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
         Closed += (_, _) => { tray.Dispose(); timer.Stop(); };
-        timer.Tick += async (_, _) => { if (IsVisible) await RefreshAsync(); };
+        timer.Tick += async (_, _) => { if (IsVisible && refreshGate.CurrentCount > 0) await RefreshAsync(); };
         Loaded += async (_, _) => { timer.Start(); await RefreshAsync(); };
     }
-    internal void Open() { Show(); WindowState = WindowState.Normal; Activate(); }
-    async Task RefreshAsync()
+    internal void Open()
+    {
+        var reload = IsLoaded && !IsVisible;
+        Show();
+        WindowState = WindowState.Normal;
+        Activate();
+        if (reload) _ = RefreshAsync();
+    }
+    async Task RefreshAsync(bool sourcesOnly = false)
     {
         var version = ++requestVersion;
-        var from = FromDate.SelectedDate ?? DateTime.Today;
-        var to = (ToDate.SelectedDate ?? DateTime.Today).AddDays(1).AddTicks(-1);
+        var from = new DateTimeOffset(FromDate.SelectedDate ?? DateTime.Today);
+        var to = new DateTimeOffset((ToDate.SelectedDate ?? DateTime.Today).AddDays(1).AddTicks(-1));
         if (from > to) { StatusText.Text = "起始日期不能晚于结束日期。"; return; }
+        if (requestedWindow != (from, to)) selectedCandle = null;
+        requestedWindow = (from, to);
         var selectedFolder = folder;
+        var source = selectedCandle;
+        var loadFiles = Sources.SelectedIndex == 1;
         await refreshGate.WaitAsync();
         try
         {
             if (version != requestVersion) return;
-            StatusText.Text = "正在读取统计…";
-            var next = await Task.Run(() => Viewer.Read(options.DataDir, new DateTimeOffset(from), new DateTimeOffset(to), selectedFolder));
+            var existing = sourcesOnly && report is { } current && current.From == from && current.To == to ? current : null;
+            var previousStatus = StatusText.Text;
+            StatusText.Text = existing is null ? "正在读取统计…" : "正在读取变化来源…";
+            var next = await Task.Run(() =>
+            {
+                if (existing is null)
+                    return Viewer.ReadDashboard(options.DataDir, from, to, selectedFolder, loadFiles, source);
+                var scopedFrom = source?.Start ?? (existing.DiskDeltaBytes.HasValue ? existing.FirstObservation!.At : from);
+                var scopedTo = source?.End ?? (existing.DiskDeltaBytes.HasValue ? existing.LastObservation!.At : to);
+                var scoped = Viewer.ReadSources(options.DataDir, scopedFrom, scopedTo, selectedFolder, loadFiles);
+                return scoped is null ? null : existing with
+                {
+                    Folders = scoped.Folders,
+                    Files = scoped.Files,
+                    FileDetailsComplete = existing.FileDetailsAvailableFrom is not { } cutoff || scopedFrom >= cutoff
+                };
+            });
             if (version != requestVersion) return;
-            report = next;
             if (next is null)
             {
                 DiskTotal.Text = FileTotal.Text = UnknownTotal.Text = "未知";
                 GrossTotal.Text = "等待采集";
                 StatusText.Text = "尚无数据库。请运行安装命令建立后台服务；此查看器不会创建数据库或申请管理员权限。";
                 WindowText.Text = "数据目录：" + options.DataDir + "（数据盘不可用时不会改用 C 盘）";
-                Folders.ItemsSource = null; Files.ItemsSource = null; Trend.Children.Clear();
+                ClearReport();
                 return;
             }
             var rows = await Task.Run(() => (
-                Folders: next.Folders.OrderByDescending(f => f.NetBytes).Take(5000).Select(f => new FolderRow(f.Path, f.NetBytes, f.AddedBytes, f.ReleasedBytes, f.MigratedInBytes, f.MigratedOutBytes)).ToArray(),
-                Files: next.Files.OrderByDescending(f => f.AddedBytes - f.ReleasedBytes).Take(5000).Select(f => new FileRow(f, f.Path ?? f.OldPath ?? "路径未解析（已计入总账）", Viewer.Kind(f.Kind), Bytes(f.AddedBytes), Bytes(f.ReleasedBytes), Time(f.At), Time(f.PreviousObservedAt))).ToArray()));
+                Folders: next.Folders.Select(f => new FolderRow(f.Path, f.NetBytes, f.AddedBytes, f.ReleasedBytes, f.MigratedInBytes, f.MigratedOutBytes)).ToArray(),
+                Files: next.Files.Select(f => new FileRow(f, f.Path ?? f.OldPath ?? "路径未解析（已计入总账）", Viewer.Kind(f.Kind), Bytes(f.AddedBytes), Bytes(f.ReleasedBytes), Time(f.At), Time(f.PreviousObservedAt))).ToArray(),
+                Candles: existing is not null ? candles : DiskTrend.Build(next.Samples, DiskTrend.IntervalFor(to - from))));
             if (version != requestVersion) return;
-            Apply(next, rows.Folders, rows.Files);
+            report = next with { Samples = [] };
+            candles = rows.Candles;
+            displayedFolder = selectedFolder;
+            displayedSource = source;
+            Apply(next, rows.Folders, rows.Files, loadFiles);
+            if (existing is not null)
+            {
+                StatusText.Text = previousStatus;
+                return;
+            }
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(1));
             try
             {
@@ -84,12 +128,21 @@ public partial class MainWindow : Window
                 if (version == requestVersion) StatusText.Text += " · 后台服务未连接，当前显示已保存历史。";
             }
         }
-        catch (Exception e) { StatusText.Text = "读取失败：" + e.Message + "；未创建替代数据库。"; }
+        catch (Exception e) { if (version == requestVersion) StatusText.Text = "读取失败：" + e.Message; }
         finally { refreshGate.Release(); }
     }
     static string Bytes(long? n) => n.HasValue ? Accounting.DisplayBytes(n.Value) : "未知";
     static string Time(DateTimeOffset? at) => at?.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss zzz") ?? "未知";
-    void Apply(ReportSnapshot r, FolderRow[] folderRows, FileRow[] fileRows)
+    void ClearReport()
+    {
+        report = null;
+        candles = [];
+        Folders.ItemsSource = Files.ItemsSource = null;
+        FileInfo.Clear();
+        Coverage.Clear();
+        Trend.Children.Clear();
+    }
+    void Apply(ReportSnapshot r, FolderRow[] folderRows, FileRow[] fileRows, bool loadFiles)
     {
         DiskTotal.Text = Bytes(r.DiskDeltaBytes); FileTotal.Text = Bytes(r.NetBytes); UnknownTotal.Text = Bytes(r.UnattributedBytes);
         GrossTotal.Text = Bytes(r.AddedBytes) + " / " + Bytes(r.ReleasedBytes);
@@ -98,10 +151,19 @@ public partial class MainWindow : Window
         else StatusText.Foreground = Brushes.DarkSlateGray;
         WindowText.Text = $"实际比较：{Time(r.FirstObservation?.At)} → {Time(r.LastObservation?.At)}。" + (r.DiskDeltaBytes is null ? "有效磁盘样本不足或卷身份不同，磁盘变化未知。" : "正数为多占用，负数为释放。") + "\n" + Explain(r.Status.Message);
         Folders.ItemsSource = folderRows;
-        FolderText.Text = (folder ?? "整盘目录") + $" · {r.Folders.Count:N0} 个目录，最多显示前5000项。双击下钻；各级包含子级，不可累加，净变化含迁移。";
+        ParentFolder.IsEnabled = displayedFolder is not null;
+        FolderText.Text = (displayedFolder ?? @"C:\") + $" · {r.Folders.Count:N0} 个直属子目录。双击下钻，子目录数字已含其内部变化。";
         Files.ItemsSource = fileRows;
-        DetailText.Text = $"文件明细 {r.Files.Count:N0} 项，最多显示前5000项；CSV 导出所有查询明细。" + (r.FileDetailsComplete ? "所选窗口明细保留完整。" : $"部分明细已超过30天保留期，目录总账仍保留；明细起点 {Time(r.FileDetailsAvailableFrom)}。");
+        FileInfo.Clear();
+        DetailText.Text = loadFiles
+            ? $"当前目录直属文件 · 已加载 {r.Files.Count:N0} 条，按增减与迁移量显示前 {MonitorStore.DashboardFileLimit:N0} 条。"
+                + (r.FileDetailsComplete ? "" : $"明细保留起点 {Time(r.FileDetailsAvailableFrom)}。")
+            : "打开文件变化明细后加载当前目录的直属文件。";
         Coverage.Text = "采集状态：" + r.Status.State + "\n" + Explain(r.Status.Message) + "\n\n" + string.Join("\n\n", r.CoverageNotes.Select(n => $"{Time(n.Start)} → {Time(n.End)}\n{CoverageName(n.Code)}：{Explain(n.Message)}"));
+        SourceHeading.Text = displayedSource is { } candle
+            ? $"变化来源 · {candle.Start.ToLocalTime():MM-dd HH:mm} – {candle.End.ToLocalTime():MM-dd HH:mm}"
+            : "变化来源 · 整个查询区间";
+        WholeRange.IsEnabled = displayedSource is not null;
         DrawTrend();
     }
     static string Explain(string? message)
@@ -120,28 +182,6 @@ public partial class MainWindow : Window
         "active-set-recovered" => "已证实新内核会话，活动文件跟踪恢复", "dirty-overflow" => "活动文件超过跟踪上限，覆盖降级",
         "creation-allocation-unavailable" => "有创建证据但分配大小未知", _ => code
     };
-    void DrawTrend()
-    {
-        Trend.Children.Clear();
-        if (report is null || report.Samples.Count == 0 || Trend.ActualWidth < 20) return;
-        var samples = report.Samples.OrderBy(s => s.At).ToArray();
-        double low = samples.Min(s => s.TotalBytes - s.FreeBytes), high = samples.Max(s => s.TotalBytes - s.FreeBytes);
-        double range = Math.Max(1, high - low), span = Math.Max(1, (samples[^1].At - samples[0].At).TotalSeconds);
-        TrendLabel.Text = $"整盘已用空间 {Bytes((long)low)} — {Bytes((long)high)} · {samples.Length:N0} 个实际样本 · 超过2分钟或卷变化处断开";
-        Polyline? line = null;
-        double lastX = -100;
-        for (int i = 0; i < samples.Length; i++)
-        {
-            var s = samples[i];
-            bool broken = i == 0 || s.At - samples[i - 1].At > TimeSpan.FromMinutes(2) || s.VolumeId != samples[i - 1].VolumeId;
-            if (broken) { line = new Polyline { Stroke = Brushes.SteelBlue, StrokeThickness = 2 }; Trend.Children.Add(line); lastX = -100; }
-            double x = 5 + (s.At - samples[0].At).TotalSeconds / span * (Trend.ActualWidth - 10);
-            double y = 7 + (high - (s.TotalBytes - s.FreeBytes)) / range * Math.Max(1, Trend.ActualHeight - 14);
-            bool endpoint = i == samples.Length - 1 || samples[i + 1].At - s.At > TimeSpan.FromMinutes(2) || samples[i + 1].VolumeId != s.VolumeId;
-            if (x - lastX >= 2 || endpoint) { line!.Points.Add(new Point(x, y)); lastX = x; }
-            if (broken || endpoint) Trend.Children.Add(new Ellipse { Width = 4, Height = 4, Fill = Brushes.SteelBlue, Margin = new Thickness(x - 2, y - 2, 0, 0) });
-        }
-    }
     async Task Send(ControlCommand command)
     {
         var label = command switch { ControlCommand.Pause => "暂停", ControlCommand.Resume => "恢复", ControlCommand.Rescan => "核对", _ => "控制" };
@@ -158,8 +198,20 @@ public partial class MainWindow : Window
     async void RefreshClick(object sender, RoutedEventArgs e) => await RefreshAsync();
     async void TodayClick(object sender, RoutedEventArgs e) { FromDate.SelectedDate = ToDate.SelectedDate = DateTime.Today; await RefreshAsync(); }
     async void WeekClick(object sender, RoutedEventArgs e) { FromDate.SelectedDate = DateTime.Today.AddDays(-6); ToDate.SelectedDate = DateTime.Today; await RefreshAsync(); }
-    async void RootClick(object sender, RoutedEventArgs e) { folder = null; await RefreshAsync(); }
-    async void DrillClick(object sender, MouseButtonEventArgs e) { if (Folders.SelectedItem is FolderRow row) { folder = row.Path; await RefreshAsync(); } }
+    async void RootClick(object sender, RoutedEventArgs e) { folder = null; await RefreshAsync(sourcesOnly: true); }
+    async void ParentClick(object sender, RoutedEventArgs e)
+    {
+        var parent = Accounting.Ancestors(folder).FirstOrDefault();
+        folder = parent is { Length: > 3 } ? parent : null;
+        await RefreshAsync(sourcesOnly: true);
+    }
+    async void DrillClick(object sender, MouseButtonEventArgs e) { if (Folders.SelectedItem is FolderRow row) { folder = row.Path; await RefreshAsync(sourcesOnly: true); } }
+    async void SourceTabChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (IsLoaded && IsVisible && ReferenceEquals(sender, e.OriginalSource) && Sources.SelectedIndex == 1)
+            await RefreshAsync(sourcesOnly: true);
+    }
+    async void WholeRangeClick(object sender, RoutedEventArgs e) { selectedCandle = null; await RefreshAsync(sourcesOnly: true); }
     async void PauseClick(object sender, RoutedEventArgs e) => await Send(ControlCommand.Pause);
     async void ResumeClick(object sender, RoutedEventArgs e) => await Send(ControlCommand.Resume);
     async void ScanClick(object sender, RoutedEventArgs e) => await Send(ControlCommand.Rescan);
@@ -175,8 +227,21 @@ public partial class MainWindow : Window
         if (report is null) { MessageBox.Show("尚无可导出的统计。", "C盘空间账本"); return; }
         var dialog = new Microsoft.Win32.SaveFileDialog { Filter = "CSV 文件|*.csv", FileName = "C盘空间账本.csv" };
         if (dialog.ShowDialog(this) != true) return;
-        var snapshot = report;
-        try { await Task.Run(() => File.WriteAllText(dialog.FileName, Viewer.Export(snapshot), new UTF8Encoding(true))); MessageBox.Show("已导出所选窗口和目录的全部查询明细。", "C盘空间账本"); }
+        if (report is not { } current) return;
+        var exportFrom = displayedSource?.Start ?? current.From;
+        var exportTo = displayedSource?.End ?? current.To;
+        var exportFolder = displayedFolder;
+        try
+        {
+            await Task.Run(() =>
+            {
+                var snapshot = Viewer.Read(options.DataDir, exportFrom, exportTo, exportFolder)
+                    ?? throw new IOException("账本数据库不可用。");
+                using var writer = new StreamWriter(dialog.FileName, false, new UTF8Encoding(true));
+                Viewer.Export(snapshot, writer);
+            });
+            MessageBox.Show("已导出所选时段和目录的全部查询明细。", "C盘空间账本");
+        }
         catch (Exception error) { MessageBox.Show("导出失败：" + error.Message, "C盘空间账本"); }
     }
     sealed record FolderRow(string Path, long NetBytes, long AddedBytes, long ReleasedBytes, long InBytes, long OutBytes)
