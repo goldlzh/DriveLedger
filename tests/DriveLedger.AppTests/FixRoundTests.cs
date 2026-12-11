@@ -151,7 +151,10 @@ static class FixRoundTests
             var thread = new Thread(() => {
                 DriveLedger.App.MainWindow? window = null;
                 try {
-                    window = new(Options.Parse([]));
+                    window = new(Options.Parse(["--data-dir", Path.Combine(root, "wpf-viewer")]));
+                    assert(window.Title == "空间账本");
+                    var tray = (System.Windows.Forms.NotifyIcon)typeof(MainWindow).GetField("tray", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
+                    assert(tray.Text == window.Title);
                     var type = typeof(DriveLedger.App.MainWindow).GetNestedType("FolderRow", BindingFlags.NonPublic)!;
                     var rows = new[] { ("small", 900L * 1024), ("medium", 12L * 1024 * 1024), ("large", 2L * 1024 * 1024 * 1024) }.Select(x => Activator.CreateInstance(type, x.Item1, x.Item2, x.Item2, x.Item2, x.Item2, x.Item2)!).ToArray();
                     var grid = (DataGrid)window.FindName("Folders"); grid.ItemsSource = rows;

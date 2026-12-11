@@ -4,7 +4,10 @@ public sealed record FileObservation(string FileId, IReadOnlyList<string> Paths,
     long? LogicalBytes, bool IsDirectory = false, bool IsReparsePoint = false);
 public sealed record JournalCheckpoint(string VolumeId, string JournalId, long NextUsn);
 public sealed record DiskSample(DateTimeOffset At, string VolumeId, long TotalBytes, long FreeBytes);
-public sealed record CoverageNote(string Code, string Message, DateTimeOffset Start, DateTimeOffset? End);
+public sealed record CoverageNote(string Code, string Message, DateTimeOffset Start, DateTimeOffset? End)
+{
+    public long Occurrences { get; init; } = 1;
+}
 public sealed record CollectorStatus(string State = "未启动", bool BaselineReady = false,
     long FilesObserved = 0, long AccessFailures = 0, string? Message = null, DateTimeOffset? UpdatedAt = null);
 public sealed record FolderChange(string Path, long AddedBytes, long ReleasedBytes, long MigratedInBytes, long MigratedOutBytes)

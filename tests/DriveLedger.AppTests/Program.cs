@@ -46,6 +46,27 @@ Check("separate drive ledgers preserve the original C database and cannot fall b
     Reject(() => Options.Parse(["--configure-drives", "--drives", @"D:\..\C"]));
     Reject(() => Options.Parse(["--service", "--drives", "C,D"]));
 });
+Check("D drive reports include its root children and retain nested export detail", () =>
+{
+    var directory = Path.Combine(root, "drive-d-report");
+    var store = new MonitorStore(Path.Combine(directory, "ledger-D.db"));
+    store.Initialize();
+    var from = DateTimeOffset.Now;
+    var to = from.AddMinutes(2);
+    store.ApplyBatch([new("direct", [@"D:\direct.bin"], 42, 42),
+        new("nested", [@"D:\Folder\nested.bin"], 17, 17)], [], from.AddMinutes(1));
+
+    foreach (var report in new[] { store.QueryReport(from, to, drive: 'D'), Viewer.Read(directory, from, to, drive: 'D')! })
+    {
+        Assert(report.Folders.Single(f => f.Path == @"D:\Folder").AddedBytes == 17);
+        Assert(report.Files.Single(f => f.FileId == "direct").Path == @"D:\direct.bin");
+        Assert(report.Files.Single(f => f.FileId == "nested").Path == @"D:\Folder\nested.bin");
+    }
+    var dashboard = store.QueryDashboard(from, to, loadFiles: true, drive: 'D');
+    Assert(dashboard.Folders.Single().Path == @"D:\Folder");
+    Assert(dashboard.Files.Single().Path == @"D:\direct.bin");
+    Reject(() => store.QueryReport(from, to, drive: '?'));
+});
 Check("arguments isolate fixture pipe and reject conflicting modes", () => {
     Reject(() => Options.Parse(["--collect"]));
     Reject(() => Options.Parse(["--install", "--service"]));

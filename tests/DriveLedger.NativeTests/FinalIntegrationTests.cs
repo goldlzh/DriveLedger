@@ -17,7 +17,7 @@ static class FinalIntegrationTests
     static string? Sql(MonitorStore s, string sql) { using var c = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={s.DatabasePath}"); c.Open(); using var cmd = c.CreateCommand(); cmd.CommandText = sql; return cmd.ExecuteScalar()?.ToString(); }
     static CollectorOptions Options(string p) => new(FixtureScanRoot: p, JournalInterval: TimeSpan.FromMilliseconds(50), SampleInterval: TimeSpan.FromMilliseconds(50), ScanInterval: TimeSpan.FromSeconds(3), BatchDelay: TimeSpan.Zero);
     static void Run(Collector c, Action action) { using var stop = new CancellationTokenSource(); var task = Task.Run(() => c.RunAsync(stop.Token)); try { action(); } finally { stop.Cancel(); task.GetAwaiter().GetResult(); } }
-    public static void Register(List<(string, Action)> tests)
+    public static void Register(List<(string, Action)> tests, List<(string, Action)> journalTests)
     {
         tests.Add(("new and growing writers get high-frequency slots and stable writers still rotate", () =>
         {
@@ -128,7 +128,7 @@ static class FinalIntegrationTests
             });
         })));
         foreach (var trigger in new[] { "journal-loss", "overflow", "retry-overflow" })
-            tests.Add(($"runtime {trigger} retains degraded coverage after omitted writer growth repair and restart", () => Fixture((p, s) =>
+            journalTests.Add(($"runtime {trigger} retains degraded coverage after omitted writer growth repair and restart", () => Fixture((p, s) =>
             {
                 var armed = 0; Collector? c = null;
                 FileObservation Observe(UsnJournal j, ulong id)

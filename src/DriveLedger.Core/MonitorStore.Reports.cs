@@ -6,8 +6,8 @@ public sealed partial class MonitorStore
 {
     public const int DashboardFileLimit = 500;
 
-    public ReportSnapshot QueryReport(DateTimeOffset from, DateTimeOffset to, string? folder = null) =>
-        ReadReport(from, to, folder, compact: false, loadFiles: true, null, null, 'C');
+    public ReportSnapshot QueryReport(DateTimeOffset from, DateTimeOffset to, string? folder = null, char drive = 'C') =>
+        ReadReport(from, to, folder, compact: false, loadFiles: true, null, null, drive);
 
     public ReportSnapshot QueryDashboard(DateTimeOffset from, DateTimeOffset to, string? folder = null,
         bool loadFiles = false, DateTimeOffset? sourceFrom = null, DateTimeOffset? sourceTo = null, char drive = 'C') =>
@@ -43,13 +43,13 @@ public sealed partial class MonitorStore
         if (compact)
         {
             using var cmd = Command(c, t, """
-                SELECT json_extract(payload,'$.Code'), COUNT(*), MIN(start), MAX(COALESCE(end,start)), MIN(json_extract(payload,'$.Message'))
+                SELECT json_extract(payload,'$.Code'), SUM(COALESCE(json_extract(payload,'$.Occurrences'),1)), MIN(start), MAX(COALESCE(end,start)), MIN(json_extract(payload,'$.Message'))
                 FROM coverage WHERE start<=$1 AND (end IS NULL OR end >= $0) GROUP BY 1 ORDER BY 3
                 """, from.ToUnixTimeMilliseconds(), to.ToUnixTimeMilliseconds());
             using var r = cmd.ExecuteReader();
             while (r.Read())
                 notes.Add(new(r.GetString(0), $"共 {r.GetInt64(1):N0} 条记录。示例：{r.GetString(4)}",
-                    DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(2)), DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(3))));
+                    DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(2)), DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(3))) { Occurrences = r.GetInt64(1) });
         }
         else
         {
@@ -94,13 +94,25 @@ public sealed partial class MonitorStore
     {
         var scope = folder ?? Accounting.DriveRoot(drive);
         var folders = new List<FolderChange>();
-        var folderSql = compact ? """
-            SELECT path,SUM(added),SUM(released),SUM(moved_in),SUM(moved_out) FROM directory_deltas
-            WHERE at>$0 AND at<=$1 AND driveledger_direct_child(path,$2)
+        const string columns = "path,added,released,moved_in,moved_out";
+        var predicate = "at>$0 AND at<=$1";
+        if (compact) predicate += " AND driveledger_parent(path) COLLATE DRIVELEDGER_PATH=$2";
+        var folderRows = $"SELECT {columns} FROM directory_deltas WHERE {predicate}";
+        // A viewer can open a pre-migration database without initializing a writer.
+        if (compact && HasSchemaObject(c,t,"index","directory_parent_time"))
+        {
+            folderRows += " AND parent_indexed=1";
+            if (Meta(c,t,"legacyDirectoryEnd") is not null)
+            {
+                folderRows += $" UNION ALL SELECT {columns} FROM directory_deltas WHERE {predicate} AND parent_indexed=0" +
+                    " AND at<=MIN($1,(SELECT CAST(value AS INTEGER) FROM meta WHERE key='legacyDirectoryEnd'))";
+            }
+        }
+        if (HasSchemaObject(c,t,"table","directory_days"))
+            folderRows += $" UNION ALL SELECT {columns} FROM directory_days WHERE {predicate}";
+        var folderSql = $"""
+            SELECT path,SUM(added),SUM(released),SUM(moved_in),SUM(moved_out) FROM ({folderRows})
             GROUP BY path ORDER BY SUM(added)-SUM(released)+SUM(moved_in)-SUM(moved_out) DESC
-            """ : """
-            SELECT path,SUM(added),SUM(released),SUM(moved_in),SUM(moved_out) FROM directory_deltas
-            WHERE at>$0 AND at<=$1 GROUP BY path ORDER BY SUM(added)-SUM(released)+SUM(moved_in)-SUM(moved_out) DESC
             """;
         if (compact) c.CreateFunction<string?, string, bool>("driveledger_direct_child", DirectChild, isDeterministic: true);
         using (var cmd = Command(c, t, folderSql, compact ? [detailFrom, detailTo, scope] : [detailFrom, detailTo]))
@@ -127,5 +139,12 @@ public sealed partial class MonitorStore
         if (path is null || path.Length <= 3) return false;
         var slash = path.LastIndexOf('\\');
         return slash >= 2 && path.AsSpan(0, slash == 2 ? 3 : slash).Equals(scope, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static string? ParentPath(string path)
+    {
+        if (path.Length <= 3) return null;
+        var slash = path.LastIndexOf('\\');
+        return slash < 2 ? null : path[..(slash == 2 ? 3 : slash)];
     }
 }

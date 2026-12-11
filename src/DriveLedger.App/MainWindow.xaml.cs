@@ -36,7 +36,7 @@ public partial class MainWindow : Window
         DriveSettingsButton.IsEnabled = options.FixtureRoot is null && Installer.CanConfigure(options.DataDir);
         FromDate.SelectedDate = DateTime.Today;
         ToDate.SelectedDate = DateTime.Today;
-        tray = new Forms.NotifyIcon { Text = "C盘空间账本", Icon = System.Drawing.SystemIcons.Information, Visible = true };
+        tray = new Forms.NotifyIcon { Text = Title, Icon = System.Drawing.SystemIcons.Information, Visible = true };
         var menu = new Forms.ContextMenuStrip();
         menu.Items.Add("打开账本", null, (_, _) => Dispatcher.Invoke(Open));
         menu.Items.Add("退出查看器（采集服务继续）", null, (_, _) => Dispatcher.Invoke(() => { exiting = true; Close(); }));
@@ -199,7 +199,7 @@ public partial class MainWindow : Window
             await RefreshAsync();
             if (drive == currentDrive) StatusText.Text += " · " + label + "请求已接收，状态将在采集周期内更新。";
         }
-        catch (Exception e) { MessageBox.Show("服务控制失败：" + e.Message + "\n请检查后台服务是否运行。", "C盘空间账本"); }
+        catch (Exception e) { MessageBox.Show("服务控制失败：" + e.Message + "\n请检查后台服务是否运行。", Title); }
     }
     async void RefreshClick(object sender, RoutedEventArgs e) => await RefreshAsync();
     async void TodayClick(object sender, RoutedEventArgs e) { FromDate.SelectedDate = ToDate.SelectedDate = DateTime.Today; await RefreshAsync(); }
@@ -230,7 +230,7 @@ public partial class MainWindow : Window
     }
     async void ExportClick(object sender, RoutedEventArgs e)
     {
-        if (report is not { } current) { MessageBox.Show("尚无可导出的统计。", "C盘空间账本"); return; }
+        if (report is not { } current) { MessageBox.Show("尚无可导出的统计。", Title); return; }
         var drive = currentDrive;
         var exportFrom = displayedSource?.Start ?? current.From;
         var exportTo = displayedSource?.End ?? current.To;
@@ -246,9 +246,9 @@ public partial class MainWindow : Window
                 using var writer = new StreamWriter(dialog.FileName, false, new UTF8Encoding(true));
                 Viewer.Export(snapshot, writer);
             });
-            MessageBox.Show("已导出所选时段和目录的全部查询明细。", "C盘空间账本");
+            MessageBox.Show("已导出所选时段和目录的全部查询明细。", Title);
         }
-        catch (Exception error) { MessageBox.Show("导出失败：" + error.Message, "C盘空间账本"); }
+        catch (Exception error) { MessageBox.Show("导出失败：" + error.Message, Title); }
     }
     sealed record FolderRow(string Path, long NetBytes, long AddedBytes, long ReleasedBytes, long InBytes, long OutBytes)
     {

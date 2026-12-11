@@ -13,11 +13,13 @@ internal sealed class ActiveFileTracker
 
     readonly Dictionary<ulong, Entry> files = [];
 
-    internal IEnumerable<ulong> References => files.Keys;
+    internal IEnumerable<ulong> References => files.Where(pair => !pair.Value.FinalRead).Select(pair => pair.Key);
+    internal IEnumerable<ulong> FinalReads => files.Where(pair => pair.Value.FinalRead).Select(pair => pair.Key);
+    internal bool Contains(ulong reference) => files.ContainsKey(reference);
     internal void Clear() => files.Clear();
     internal void Remove(ulong reference) => files.Remove(reference);
 
-    internal bool TryTrack(ulong reference, long? allocatedBytes, long now)
+    internal bool TryTrack(ulong reference, long? allocatedBytes, long now, bool finalRead = false)
     {
         if (!files.TryGetValue(reference, out var entry))
         {
@@ -26,19 +28,23 @@ internal sealed class ActiveFileTracker
             files.Add(reference, entry = new Entry());
         }
 
+        entry.FinalRead = finalRead;
         entry.Observe(allocatedBytes, now);
         return true;
     }
 
     internal ulong[] SelectForRefresh(long now)
     {
+        var eligible = files.Where(file => now >= file.Value.RetryAt);
         if (files.Count <= HighFrequencyCapacity)
-            return files.Keys.ToArray();
+            return eligible.Select(file => file.Key).ToArray();
 
-        var ranked = files.OrderByDescending(file => file.Value.Priority(now))
+        var ranked = eligible.OrderByDescending(file => file.Value.Priority(now))
             .ThenByDescending(file => file.Value.NeedsFirstRefresh)
             .ThenBy(file => file.Key)
             .ToArray();
+        if (ranked.Length <= HighFrequencyCapacity)
+            return ranked.Select(file => file.Key).ToArray();
         var lowFrequencyCount = ranked.Length - HighFrequencyCapacity;
         var lowFrequencyBudget = (lowFrequencyCount + LowFrequencyRounds - 1) / LowFrequencyRounds;
         return ranked.Take(HighFrequencyCapacity)
@@ -49,12 +55,26 @@ internal sealed class ActiveFileTracker
             .ToArray();
     }
 
-    internal void Refreshed(ulong reference, long? allocatedBytes, long now)
+    internal bool Refreshed(ulong reference, long? allocatedBytes, long now)
     {
         var entry = files[reference];
+        if (entry.FinalRead)
+        {
+            if (allocatedBytes.HasValue) return files.Remove(reference);
+            BackOff(reference, now);
+        }
         entry.NeedsFirstRefresh = false;
         entry.LastRefresh = now;
         entry.Observe(allocatedBytes, now);
+        return false;
+    }
+
+    internal void BackOff(ulong reference, long now)
+    {
+        if (!files.TryGetValue(reference, out var entry)) return;
+        entry.RetrySeconds = Math.Min(300, Math.Max(10, entry.RetrySeconds * 2));
+        entry.RetryAt = now + entry.RetrySeconds * Stopwatch.Frequency;
+        entry.LastRefresh = now;
     }
 
     sealed class Entry
@@ -63,7 +83,10 @@ internal sealed class ActiveFileTracker
         long change;
         long changedAt;
         internal bool NeedsFirstRefresh = true;
+        internal bool FinalRead;
         internal long LastRefresh;
+        internal int RetrySeconds;
+        internal long RetryAt;
 
         internal double Priority(long now) =>
             Math.Max(Activity(now), NeedsFirstRefresh ? FirstRefreshPriorityBytes : 0);
@@ -73,6 +96,11 @@ internal sealed class ActiveFileTracker
 
         internal void Observe(long? allocatedBytes, long now)
         {
+            if (allocatedBytes.HasValue)
+            {
+                RetryAt = 0;
+                RetrySeconds = 0;
+            }
             if (allocatedBytes is not >= 0)
                 return;
 

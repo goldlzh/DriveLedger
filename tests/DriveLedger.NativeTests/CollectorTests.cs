@@ -1,5 +1,7 @@
 using DriveLedger.Core;
 using DriveLedger.Windows;
+using System.Security.AccessControl;
+using System.Security.Principal;
 
 static class CollectorTests
 {
@@ -20,9 +22,94 @@ static class CollectorTests
         }
     }
 
-    public static void Register(List<(string, Action)> tests)
+    public static void Register(List<(string, Action)> tests, List<(string, Action)> journalTests)
     {
-        tests.Add(("routine scan refreshes active writers and retains concurrent journal creations",()=>Fixture((p,s)=> {
+        tests.Add(("access-denied subtree preserves identities while a traversed sibling reconciles", () => Fixture((p, s) =>
+        {
+            var root = Directory.CreateDirectory(Path.Combine(p, "observed")).FullName;
+            var original = Directory.CreateDirectory(Path.Combine(root, "before-rename"));
+            var sibling = Directory.CreateDirectory(Path.Combine(root, "Protected-other")).FullName;
+            var excluded = Directory.CreateDirectory(Path.Combine(root, "excluded")).FullName;
+            var hidden = Path.Combine(original.FullName, "hidden");
+            File.WriteAllBytes(hidden, new byte[4096]);
+            var start = DateTimeOffset.Now;
+            var existing = NativeMetadata.Read(hidden);
+            var oldDirectory = NativeMetadata.Read(original.FullName);
+            var movedPath = Path.Combine(sibling, "moved");
+            var deletedPath = Path.Combine(sibling, "gone");
+            File.WriteAllBytes(movedPath, new byte[8192]);
+            File.WriteAllBytes(deletedPath, new byte[4096]);
+            var moved = NativeMetadata.Read(movedPath);
+            var deleted = NativeMetadata.Read(deletedPath);
+            var denied = new DirectoryInfo(Path.Combine(root, "Protected"));
+            Directory.Move(original.FullName, denied.FullName);
+            File.Move(movedPath, Path.Combine(denied.FullName, "moved"));
+            File.Delete(deletedPath);
+            var acl = denied.GetAccessControl();
+            using var identity = WindowsIdentity.GetCurrent();
+            var denyList = new FileSystemAccessRule(identity.User!, FileSystemRights.ListDirectory, AccessControlType.Deny);
+            var elevated = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            // A restricted runner can deny the same native directory-list open with an exclusive handle.
+            using var exclusive = elevated ? null : Native.CreateFile(denied.FullName, 1, 0, IntPtr.Zero, 3, 0x02200000, IntPtr.Zero);
+            if (exclusive is { IsInvalid: true }) throw NativeMetadata.Error();
+            if (elevated)
+            {
+                acl.AddAccessRule(denyList);
+                denied.SetAccessControl(acl);
+            }
+            try
+            {
+                s.ApplyBatch([
+                    existing, oldDirectory, moved, deleted,
+                    new("protected-dir", [denied.FullName], 1, 1, true),
+                    new("links", [Path.Combine(root, "absent"), Path.Combine(denied.FullName.ToUpperInvariant(), "deep", "alias")], 2, 2),
+                    new("excluded", [Path.Combine(excluded, "unknown")], 3, 3),
+                    new("outside", [Path.Combine(p, "other-scope")], 4, 4),
+                    new("pathless", [], 5, 5),
+                    new("unknown-id", [Path.Combine(sibling, "absent")], 6, 6)
+                ], [], start, baseline: true);
+                s.SetCollectorStatus(new("ready", true));
+                using var stop = new CancellationTokenSource();
+                var collector = new Collector(s, new(Volume: Path.GetPathRoot(root)!, FixtureScanRoot: root, ExcludedRoot: excluded));
+                var running = Task.Run(() => collector.RunAsync(stop.Token));
+                try { Wait(() => s.ReadLastCompletedScan() >= start); }
+                finally { stop.Cancel(); running.GetAwaiter().GetResult(); }
+
+                var report = s.QueryReport(start.AddSeconds(-1), DateTimeOffset.Now.AddSeconds(1));
+                Check(report.CoverageNotes.Any(n => n.Code == "incomplete-scan" && n.End.HasValue), "missing bounded coverage for denied path");
+                Check(report.Files.Where(f => f.Kind == "deleted").Select(f => f.FileId).SequenceEqual([deleted.FileId]), "only the truly deleted native identity should be released");
+                var later = DateTimeOffset.Now.AddMinutes(1);
+                s.ApplyBatch([], [existing.FileId, moved.FileId, "protected-dir", "links", "excluded", "outside", "pathless", "unknown-id"], later);
+                Check(s.QueryReport(later.AddSeconds(-1), later).ReleasedBytes == existing.AllocatedBytes + moved.AllocatedBytes + 21, "an unverified identity was removed");
+            }
+            finally
+            {
+                if (elevated)
+                {
+                    acl.RemoveAccessRuleSpecific(denyList);
+                    denied.SetAccessControl(acl);
+                }
+            }
+        })));
+        tests.Add(("failure to open scan root leaves completion and unseen rows intact", () => Fixture((p, s) =>
+        {
+            var root = Path.Combine(p, "missing");
+            var before = DateTimeOffset.Now.AddDays(-1);
+            s.CompleteScan("previous", before, true, false);
+            s.ApplyBatch([new("unseen", [Path.Combine(root, "still-unknown")], 16, 16)], [], before, baseline: true);
+            s.SetCollectorStatus(new("ready", true));
+            var collector = new Collector(s, new(Volume: Path.GetPathRoot(root)!, FixtureScanRoot: root));
+            collector.RequestScan();
+            using var stop = new CancellationTokenSource();
+            var running = Task.Run(() => collector.RunAsync(stop.Token));
+            try { Wait(() => s.QueryReport(before, DateTimeOffset.Now).CoverageNotes.Any(n => n.Code == "incomplete-scan")); }
+            finally { stop.Cancel(); running.GetAwaiter().GetResult(); }
+            Check(s.ReadLastCompletedScan() == before, "unreadable scan root marked complete");
+            var later = DateTimeOffset.Now.AddMinutes(1);
+            s.ApplyBatch([], ["unseen"], later);
+            Check(s.QueryReport(later.AddSeconds(-1), later).ReleasedBytes == 16, "unreadable scan root removed unseen file");
+        })));
+        journalTests.Add(("routine scan refreshes active writers and retains concurrent journal creations",()=>Fixture((p,s)=> {
             var root=Path.Combine(p,"observed");Directory.CreateDirectory(root);
             for(var i=0;i<60;i++)File.WriteAllText(Path.Combine(root,$"seed{i:D3}"),"fixture");
             var options=new CollectorOptions(FixtureScanRoot:root,BatchSize:1,BatchDelay:TimeSpan.FromMilliseconds(100),JournalInterval:TimeSpan.FromMilliseconds(100),SampleInterval:TimeSpan.FromMilliseconds(100));
@@ -41,7 +128,7 @@ static class CollectorTests
                 Check(!s.QueryReport(start,DateTimeOffset.Now).Files.Any(x=>x.OldPath==concurrent&&x.Kind=="deleted"),"scan deleted a concurrent journal observation");
             }finally{stop.Cancel();run.GetAwaiter().GetResult();}
         })));
-        tests.Add(("active writer growth survives collector restart before close", () => Fixture((p, s) =>
+        journalTests.Add(("active writer growth survives collector restart before close", () => Fixture((p, s) =>
         {
             var root = Path.Combine(p, "observed");
             Directory.CreateDirectory(root);
@@ -111,7 +198,7 @@ static class CollectorTests
             s.RecordDiskSample(NativeMetadata.Sample("C:\\"));
             Check(s.QueryReport(start.AddSeconds(-1), DateTimeOffset.Now.AddSeconds(1)).Files.Any(x => x.FileId == "unseen" && x.ReleasedBytes == 123), "retained identity");
         })));
-        tests.Add(("journal directory rename migrates unchanged descendants without growth", () => Fixture((p, s) =>
+        journalTests.Add(("journal directory rename migrates unchanged descendants without growth", () => Fixture((p, s) =>
         {
             var root = Path.Combine(p, "observed");
             var old = Path.Combine(root, "old");
@@ -181,7 +268,7 @@ static class CollectorTests
             Check(r.AddedBytes == 130, "delta/replay");
             Check(r.CoverageNotes.Any(x => x.Code == "first-knowledge"), "missing uncertainty");
         })));
-        tests.Add(("collector real fixture baseline create grow rename delete pause and restart", () => Fixture((p, s) =>
+        journalTests.Add(("collector real fixture baseline create grow rename delete pause and restart", () => Fixture((p, s) =>
         {
             var root = Path.Combine(p, "observed");
             Directory.CreateDirectory(root);

@@ -69,7 +69,7 @@ public sealed record Options(string Mode, string DataDir, string? FixtureRoot, s
 public static class Viewer
 {
     public static ReportSnapshot? Read(string directory, DateTimeOffset from, DateTimeOffset to, string? folder = null, char drive = 'C')
-        => ReadStore(directory, drive, store => store.QueryReport(from, to, folder));
+        => ReadStore(directory, drive, store => store.QueryReport(from, to, folder, drive));
     internal static ReportSnapshot? ReadDashboard(string directory, DateTimeOffset from, DateTimeOffset to,
         string? folder, bool loadFiles, DiskCandle? source, char drive) =>
         ReadStore(directory, drive, store => store.QueryDashboard(from, to, folder, loadFiles, source?.Start, source?.End, drive));

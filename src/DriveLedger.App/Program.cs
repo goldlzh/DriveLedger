@@ -45,7 +45,7 @@ public static class Program
         {
             if (options?.Mode == "diagnose") WriteJson(options.Output, new { Success = false, Error = error.Message });
             else if (args.Length == 0 || Array.Exists(args, a => a is "--install" or "--uninstall" or "--configure-drives"))
-                MessageBox.Show(error.Message, "C盘空间账本", MessageBoxButton.OK, MessageBoxImage.Error);
+                MessageBox.Show(error.Message, "空间账本", MessageBoxButton.OK, MessageBoxImage.Error);
             else if (options?.Output is { } output) WriteJson(output, new { Success = false, Error = error.Message });
             return 1;
         }

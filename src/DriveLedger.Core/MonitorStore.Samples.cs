@@ -21,7 +21,7 @@ public sealed partial class MonitorStore
     private void InitializeSamples(SqliteConnection main)
     {
         using var disk=OpenSamples();
-        Execute(disk,null,"PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;");
+        InitializeJournal(disk);
         Execute(disk,null,"CREATE TABLE IF NOT EXISTS samples(at INTEGER NOT NULL,volume TEXT NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(at,volume))");
         // Copy first, then clear legacy rows. A restart between these operations safely replays INSERT OR IGNORE.
         Execute(disk,null,"ATTACH DATABASE $0 AS legacy",DatabasePath);

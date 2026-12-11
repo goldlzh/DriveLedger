@@ -198,6 +198,46 @@ public sealed class Collector
 
     async Task IndexLoop(string volumeId, CancellationToken token)
     {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var maintenance = Task.Run(() => PruneLoop(stop.Token), stop.Token);
+        var indexing = IndexVolume(volumeId, stop.Token);
+        try
+        {
+            await Task.WhenAny(indexing, maintenance);
+        }
+        finally
+        {
+            stop.Cancel();
+            await Task.WhenAll(indexing, maintenance);
+        }
+    }
+
+    async Task PruneLoop(CancellationToken token)
+    {
+        var next = store.ReadLastPruned()?.AddDays(1) ?? DateTimeOffset.MinValue;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var now = DateTimeOffset.Now;
+            if (next > now)
+            {
+                await Task.Delay(next - now > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : next - now, token);
+                continue;
+            }
+            try
+            {
+                store.Prune(now);
+                next = now.AddDays(1);
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException error) when (error.SqliteErrorCode is 5 or 6)
+            {
+                next = now.AddMinutes(1);
+            }
+        }
+    }
+
+    async Task IndexVolume(string volumeId, CancellationToken token)
+    {
         UsnJournal? journal = null;
         JournalState? state = null;
         var next = 0L;
@@ -279,10 +319,13 @@ public sealed class Collector
                         }
                     }
 
+                    var scope = new ScanScope(Path.GetFullPath(options.FixtureScanRoot ?? options.Volume));
+                    if (options.ExcludedRoot is not null)
+                        scope.Skip(options.ExcludedRoot);
                     bool complete;
                     try
                     {
-                        complete = await Scan(id, baseline, volumeId, token, () =>
+                        complete = await Scan(id, baseline, volumeId, scope, token, () =>
                         {
                             if (journal is null || state is null)
                                 return true;
@@ -329,11 +372,16 @@ public sealed class Collector
 
                     // Initial and partial scans remain explicitly covered even after current status becomes ready.
                     VerifyVolume(volumeId);
-                    store.CompleteScan(id, DateTimeOffset.Now, complete, baseline);
+                    using var anchor = complete && scope.HasSkippedPaths ? NativeMetadata.TryOpenScanAnchor(scope.Root, volumeId) : null;
+                    if (scope.HasSkippedPaths && anchor is null) complete = false;
+                    store.CompleteScan(id, DateTimeOffset.Now, complete, baseline, scope, anchor is null ? null : fileId =>
+                    {
+                        token.ThrowIfCancellationRequested();
+                        return NativeMetadata.IsMissingReference(anchor, volumeId, fileId);
+                    });
                     if (baseline || !complete)
                         store.AddCoverageGap(baseline ? "initial-baseline" : "incomplete-scan", "Metadata coverage interval; unavailable paths remain unknown", start, DateTimeOffset.Now);
                     Status("运行中", true);
-                    store.Prune(DateTimeOffset.Now);
                     // Attempt scheduling is separate from truthful successful completion.
                     // Partial work waits the normal interval, including across restarts.
                     nextScan = DateTimeOffset.Now + scanInterval;
@@ -384,16 +432,24 @@ public sealed class Collector
             throw new IOException("盘符对应的卷已更换。");
     }
 
-    async Task<bool> Scan(string scanId, bool baseline, string volumeId, CancellationToken token, Func<bool> refresh)
+    async Task<bool> Scan(string scanId, bool baseline, string volumeId, ScanScope scope,
+        CancellationToken token, Func<bool> refresh)
     {
         var complete = true;
         var batch = new List<FileObservation>(options.BatchSize);
-        var deadline = DateTimeOffset.Now + (options.ScanBudget ?? TimeSpan.FromMinutes(30));
+        var start = DateTimeOffset.Now;
+        var deadline = start + (options.ScanBudget ?? TimeSpan.FromMinutes(30));
+        var localFailures = 0;
         var refreshAt = DateTimeOffset.Now + (options.JournalInterval ?? TimeSpan.FromSeconds(5));
-        foreach (var item in NativeMetadata.Walk(options.FixtureScanRoot ?? options.Volume, e =>
+        foreach (var item in NativeMetadata.Walk(scope.Root, (path, fileId, exception) =>
         {
-            complete = false;
+            scope.Skip(path, fileId);
+            if (exception is null) return;
             failures++;
+            if (path.Equals(scope.Root, StringComparison.OrdinalIgnoreCase) || !Accounting.IsWithin(path, scope.Root))
+                complete = false;
+            else
+                localFailures++;
         }, token, options.ExcludedRoot, volumeId))
         {
             if (Paused || DateTimeOffset.Now > deadline)
@@ -417,6 +473,10 @@ public sealed class Collector
         if (batch.Count > 0)
             store.ApplyBatch(batch, [], DateTimeOffset.Now, true, baseline: baseline, scanId: scanId);
         complete &= refresh();
+        token.ThrowIfCancellationRequested();
+        complete &= !Paused && DateTimeOffset.Now <= deadline;
+        if (complete && localFailures > 0)
+            store.AddCoverageGap("incomplete-scan", $"Metadata unavailable at {localFailures} entries; unseen files in those paths retained.", start, DateTimeOffset.Now);
         return complete;
     }
 
@@ -430,7 +490,8 @@ public sealed class Collector
     {
         Paths = item.Paths.Where(IsMonitoredPath).ToArray()
     };
-    sealed record ActiveState(string VolumeId, ulong JournalId, ulong[]? References, string? BootSession = null, DateTimeOffset? DegradedSince = null);
+    sealed record ActiveState(string VolumeId, ulong JournalId, ulong[]? References, string? BootSession = null,
+        DateTimeOffset? DegradedSince = null, ulong[]? FinalReads = null);
     string? activeJson;
     string? activeVolume;
     ulong activeJournal;
@@ -470,7 +531,7 @@ public sealed class Collector
         activeGapAt = now;
     }
 
-    void RestoreActive(string volume, ulong journal)
+    internal void RestoreActive(string volume, ulong journal)
     {
         activeVolume = volume;
         activeJournal = journal;
@@ -488,8 +549,13 @@ public sealed class Collector
                 throw new InvalidDataException("Active set file exceeds bound");
             var json = File.ReadAllText(path);
             var state = JsonSerializer.Deserialize<ActiveState>(json) ?? throw new InvalidDataException("Invalid active set");
-            if (string.IsNullOrWhiteSpace(state.VolumeId) || state.References is null || state.References.Length > ActiveFileTracker.Capacity || state.DegradedSince > DateTimeOffset.Now || state.BootSession?.Length > 128)
+            if (string.IsNullOrWhiteSpace(state.VolumeId) || state.References is null ||
+                state.References.Length + (state.FinalReads?.Length ?? 0) > ActiveFileTracker.Capacity ||
+                state.DegradedSince > DateTimeOffset.Now || state.BootSession?.Length > 128)
                 throw new InvalidDataException("Active set structure is invalid or exceeds bound");
+            if (state.VolumeId == volume && state.JournalId == journal && state.FinalReads is not null)
+                foreach (var reference in state.FinalReads)
+                    activeFiles.TryTrack(reference, null, 0, finalRead: true);
             if (bootSession is not null && state.BootSession is not null && bootSession != state.BootSession)
             {
                 if (state.DegradedSince is { } since)
@@ -520,7 +586,8 @@ public sealed class Collector
 
     void PersistActive(string volume, ulong journal)
     {
-        var json = JsonSerializer.Serialize(new ActiveState(volume, journal, activeFiles.References.Order().ToArray(), bootSession, activeDegradedSince));
+        var json = JsonSerializer.Serialize(new ActiveState(volume, journal, activeFiles.References.Order().ToArray(),
+            bootSession, activeDegradedSince, activeFiles.FinalReads.Order().ToArray()));
         if (json == activeJson)
             return;
         var path = store.DatabasePath + ".active.json";
@@ -537,13 +604,18 @@ public sealed class Collector
     }
 
     void RefreshActiveFiles(UsnJournal journal, CancellationToken token, string? scanId = null, bool baseline = false)
+        => RefreshActiveFiles(journal.VolumeId, id => observe(journal, id), token, scanId, baseline);
+
+    internal void RefreshActiveFiles(string volumeId, Func<ulong, FileObservation> read, CancellationToken token,
+        string? scanId = null, bool baseline = false, long? timestamp = null)
     {
-        var now = Stopwatch.GetTimestamp();
+        var now = timestamp ?? Stopwatch.GetTimestamp();
         if (lastActiveRefresh is { } previous && Stopwatch.GetElapsedTime(previous, now) < (options.JournalInterval ?? TimeSpan.FromSeconds(5)))
             return;
         lastActiveRefresh = now;
 
         var removed = false;
+        var errors = new Dictionary<string, int>();
         var batch = new List<FileObservation>(options.BatchSize);
         foreach (var reference in activeFiles.SelectForRefresh(now))
         {
@@ -553,7 +625,7 @@ public sealed class Collector
             long? allocatedBytes = null;
             try
             {
-                var item = Scope(observe(journal, reference));
+                var item = Scope(read(reference));
                 if (item.Paths.Count == 0)
                 {
                     activeFiles.Remove(reference);
@@ -565,12 +637,21 @@ public sealed class Collector
                 allocatedBytes = item.AllocatedBytes;
             }
             catch (Exception exception)when (exception is Win32Exception or IOException or UnauthorizedAccessException)
-            { /* No FILE_DELETE evidence: preserve the index until journal/reconciliation. */
-                failures++;
-                store.AddCoverageGap("metadata-unavailable", exception.Message, DateTimeOffset.Now);
+            {
+                CountFailure(exception, errors);
+                // The FRN can disappear before FILE_DELETE arrives. Retire the polling
+                // candidate only; the indexed allocation still requires deletion proof.
+                if (exception is Win32Exception { NativeErrorCode: 2 or 3 } or FileNotFoundException or DirectoryNotFoundException)
+                {
+                    activeFiles.Remove(reference);
+                    removed = true;
+                }
+                else
+                    activeFiles.BackOff(reference, now);
+                continue;
             }
 
-            activeFiles.Refreshed(reference, allocatedBytes, now);
+            removed |= activeFiles.Refreshed(reference, allocatedBytes, now);
             if (batch.Count >= options.BatchSize)
             {
                 store.ApplyBatch(batch, [], DateTimeOffset.Now, true, baseline: baseline, scanId: scanId);
@@ -580,9 +661,23 @@ public sealed class Collector
 
         if (batch.Count > 0)
             store.ApplyBatch(batch, [], DateTimeOffset.Now, true, baseline: baseline, scanId: scanId);
+        store.RecordMetadataFailures(errors, DateTimeOffset.Now);
         if (removed)
-            PersistActive(journal.VolumeId, activeJournal);
+            PersistActive(volumeId, activeJournal);
     }
+
+    void CountFailure(Exception error, Dictionary<string, int> reasons)
+    {
+        failures++;
+        // Free-form IO messages can contain a different path for every reference.
+        var reason = error is Win32Exception win32
+            ? $"Win32 {win32.NativeErrorCode}: {new Win32Exception(win32.NativeErrorCode).Message}"
+            : $"{error.GetType().Name} (0x{error.HResult:X8})";
+        reasons[reason] = reasons.GetValueOrDefault(reason) + 1;
+    }
+
+    static bool IsMissingReference(Exception error) =>
+        error is Win32Exception { NativeErrorCode: 2 or 3 or 87 } or FileNotFoundException or DirectoryNotFoundException;
 
     long CatchUp(UsnJournal journal, JournalState state, long next, string? scanId, bool baseline, CancellationToken token)
     {
@@ -596,65 +691,108 @@ public sealed class Collector
             var page = journal.Read(next, state.JournalId);
             if (page.NextUsn <= next)
                 break;
-            var known = new List<FileObservation>();
-            var created = new List<FileObservation>();
-            var deleted = new List<string>();
-            var creationEvidence = new List<string>();
-            foreach (var group in page.Records.GroupBy(r => r.FileReference))
-            {
-                token.ThrowIfCancellationRequested();
-                var reason = group.Aggregate(0u, (value, r) => value | r.Reason);
-                // CLOSE summaries repeat previously accumulated FILE_CREATE flags. Only
-                // a non-close creation record establishes fresh creation provenance.
-                if (group.Any(record => (record.Reason & 0x80000100) == 0x100 && CreationIsInScope(journal, record)))
-                    creationEvidence.Add(journal.FileId(group.Key));
-                try
-                {
-                    var item = Scope(observe(journal, group.Key));
-                    if (item.Paths.Count == 0)
-                        continue;
-                    ((reason & 0x100) != 0 ? created : known).Add(item);
-                    observed++;
-                    if ((group.Last().Reason & 0x80000000) != 0)
-                        activeFiles.Remove(group.Key);
-                    else if (!activeFiles.TryTrack(group.Key, item.AllocatedBytes, Stopwatch.GetTimestamp()))
-                    {
-                        store.AddCoverageGap("dirty-overflow", "Active writer set exceeded bound; scan requested", DateTimeOffset.Now);
-                        DegradeActive("Active writer set exceeded bound");
-                    }
-                }
-                catch (Win32Exception e)
-                {
-                    if ((reason & 0x200) != 0 && e.NativeErrorCode is 2 or 3 or 87)
-                    {
-                        deleted.Add(journal.FileId(group.Key));
-                        activeFiles.Remove(group.Key);
-                    }
-                    else if (options.FixtureScanRoot is null && e.NativeErrorCode is not (2 or 3))
-                    {
-                        failures++;
-                        store.AddCoverageGap("metadata-unavailable", e.Message, DateTimeOffset.Now);
-                    }
-                }
-                catch (Exception exception)when (exception is IOException or UnauthorizedAccessException)
-                {
-                    failures++;
-                    store.AddCoverageGap("metadata-unavailable", exception.Message, DateTimeOffset.Now);
-                    // Retain a bounded retry candidate; an observation race is not deletion evidence.
-                    if (!activeFiles.TryTrack(group.Key, null, Stopwatch.GetTimestamp()))
-                        DegradeActive("Active writer retry set exceeded bound");
-                }
-            }
-
-            PersistActive(journal.VolumeId, state.JournalId);
-            var at = DateTimeOffset.Now;
-            store.ApplyJournalBatch(known.Concat(created).ToArray(), deleted, creationEvidence, at, new(journal.VolumeId, state.JournalId.ToString(), page.NextUsn), baseline, scanId);
+            ApplyJournalPage(page, journal.VolumeId, state.JournalId, id => observe(journal, id),
+                record => CreationIsInScope(journal, record), scanId, baseline, token);
             next = page.NextUsn;
         }
 
         if (scanId is not null)
             store.ApplyBatch([], [], DateTimeOffset.Now, new JournalCheckpoint(journal.VolumeId, state.JournalId.ToString(), next));
         return next;
+    }
+
+    internal void ApplyJournalPage(JournalPage page, string volumeId, ulong journalId, Func<ulong, FileObservation> read,
+        Func<UsnRecord, bool> creationInScope, string? scanId, bool baseline, CancellationToken token)
+    {
+        var observations = new List<FileObservation>();
+        var deleted = new List<string>();
+        var creationEvidence = new List<string>();
+        var errors = new Dictionary<string, int>();
+        var overflow = false;
+        var now = Stopwatch.GetTimestamp();
+        void RetryFinalRead(ulong reference, bool backOff = true)
+        {
+            if (activeFiles.TryTrack(reference, null, now, finalRead: true))
+            {
+                if (backOff) activeFiles.BackOff(reference, now);
+            }
+            else
+                overflow = true;
+        }
+        foreach (var group in page.Records.GroupBy(r => r.FileReference))
+        {
+            token.ThrowIfCancellationRequested();
+            var reason = group.Aggregate(0u, (value, r) => value | r.Reason);
+            var closed = (group.Last().Reason & 0x80000000) != 0;
+            if (!closed && activeFiles.Contains(group.Key))
+                activeFiles.TryTrack(group.Key, null, now); // A new writer can reopen before a pending final read.
+            // CLOSE summaries repeat previously accumulated FILE_CREATE flags. Only
+            // a non-close creation record establishes fresh creation provenance.
+            var hasCreation = group.Any(record => (record.Reason & 0x80000100) == 0x100 && creationInScope(record));
+            if (hasCreation)
+                creationEvidence.Add(NativeMetadata.Identity(volumeId, group.Key));
+            FileObservation item;
+            try
+            {
+                item = Scope(read(group.Key));
+            }
+            catch (Exception e) when (IsMissingReference(e))
+            {
+                if ((reason & 0x200) != 0)
+                {
+                    deleted.Add(NativeMetadata.Identity(volumeId, group.Key));
+                    activeFiles.Remove(group.Key);
+                }
+                else if (closed && activeFiles.Contains(group.Key))
+                {
+                    CountFailure(e, errors);
+                    if (e is Win32Exception { NativeErrorCode: 87 })
+                        RetryFinalRead(group.Key);
+                    else
+                        activeFiles.Remove(group.Key);
+                }
+                continue;
+            }
+            catch (Exception exception)when (exception is Win32Exception or IOException or UnauthorizedAccessException)
+            {
+                if (exception is Win32Exception && options.FixtureScanRoot is not null && !hasCreation && !activeFiles.Contains(group.Key))
+                    continue;
+                CountFailure(exception, errors);
+                if (closed)
+                {
+                    if (activeFiles.Contains(group.Key))
+                        RetryFinalRead(group.Key);
+                    else if (hasCreation && exception is IOException)
+                        RetryFinalRead(group.Key, backOff: false);
+                    continue;
+                }
+                // Retain a bounded retry candidate; an observation race is not deletion evidence.
+                if (!activeFiles.TryTrack(group.Key, null, Stopwatch.GetTimestamp()))
+                    overflow = true;
+                continue;
+            }
+            if (item.Paths.Count == 0) continue;
+            observations.Add(item);
+            observed++;
+            if (closed)
+            {
+                if (item.AllocatedBytes is null && !item.IsDirectory && (hasCreation || activeFiles.Contains(group.Key)))
+                    RetryFinalRead(group.Key);
+                else
+                    activeFiles.Remove(group.Key);
+            }
+            else if (!activeFiles.TryTrack(group.Key, item.AllocatedBytes, Stopwatch.GetTimestamp()))
+                overflow = true;
+        }
+
+        if (overflow)
+        {
+            store.AddCoverageGap("dirty-overflow", "Active writer set exceeded bound; scan requested", DateTimeOffset.Now);
+            DegradeActive("Active writer set exceeded bound");
+        }
+        PersistActive(volumeId, journalId);
+        var at = DateTimeOffset.Now;
+        store.ApplyJournalBatch(observations, deleted, creationEvidence, at, new(volumeId, journalId.ToString(), page.NextUsn), baseline, scanId, errors);
     }
 
     bool CreationIsInScope(UsnJournal journal, UsnRecord record)

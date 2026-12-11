@@ -21,16 +21,24 @@ Copy-Item -LiteralPath (Join-Path $repo 'README.md') -Destination $OutputPath -F
 Get-ChildItem -LiteralPath (Join-Path $repo 'package') -File | Copy-Item -Destination $OutputPath -Force
 # Archive sources without build outputs or private workspace state.
 $sourceZip = Join-Path (Split-Path $OutputPath -Parent) 'DriveLedger-source.zip'
-$files = Get-ChildItem -LiteralPath $repo -Recurse -File | Where-Object {
-    $_.FullName -notmatch '[\\/](\.git|\.superpowers|artifacts|bin|obj)[\\/]' -and
-    $_.FullName -notlike "$OutputPath\*" -and $_.Extension -ne '.db' -and $_.Name -ne '.git'
+function Get-SourceFiles([string]$Directory) {
+    foreach ($item in Get-ChildItem -LiteralPath $Directory) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        if ($item.Name -in @('.git', '.superpowers', 'artifacts', 'bin', 'obj')) { continue }
+        if ($item.PSIsContainer) {
+            if ($item.FullName -ne $OutputPath.TrimEnd('\')) { Get-SourceFiles $item.FullName }
+        } elseif ($item.FullName -ne $sourceZip -and $item.Name -notmatch '\.db(?:-wal|-shm|-journal)?$') {
+            $item
+        }
+    }
 }
 Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $stream = [IO.File]::Open($sourceZip, [IO.FileMode]::Create)
 $archive = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
 try {
-    foreach ($file in $files) {
-        $relative = [IO.Path]::GetRelativePath($repo, $file.FullName).Replace('\', '/')
+    foreach ($file in Get-SourceFiles $repo) {
+        $relative = $file.FullName.Substring($repo.Length + 1).Replace('\', '/')
         [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $file.FullName, $relative) | Out-Null
     }
 } finally { $archive.Dispose(); $stream.Dispose() }

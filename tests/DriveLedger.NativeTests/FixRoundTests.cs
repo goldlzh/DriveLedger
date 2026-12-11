@@ -39,9 +39,9 @@ static class FixRoundTests
     }
 
     static CollectorOptions Options(string root) => new(FixtureScanRoot: root, JournalInterval: TimeSpan.FromMilliseconds(100), SampleInterval: TimeSpan.FromMilliseconds(100), BatchDelay: TimeSpan.Zero);
-    public static void Register(List<(string, Action)> tests)
+    public static void Register(List<(string, Action)> tests, List<(string, Action)> journalTests)
     {
-        FinalIntegrationTests.Register(tests);
+        FinalIntegrationTests.Register(tests, journalTests);
         tests.Add(("proof before allocation survives reopen replay and unknown deletion", () => Fixture((p, s) =>
         {
             var at = DateTimeOffset.Now;
@@ -87,7 +87,7 @@ static class FixRoundTests
             s.Prune(t.AddDays(366));
             Check(Count() == 0, "provenance retention unbounded");
         })));
-        tests.Add(("active state persistence failure remains fatal rather than native-race recovery", () => Fixture((p, s) =>
+        journalTests.Add(("active state persistence failure remains fatal rather than native-race recovery", () => Fixture((p, s) =>
         {
             var root = Path.Combine(p, "observed");
             Directory.CreateDirectory(root);
@@ -125,7 +125,7 @@ static class FixRoundTests
                 }
             }
         })));
-        tests.Add(("native creation deliberately scanned before journal proof is attributed exactly once", () => Fixture((p, s) =>
+        journalTests.Add(("native creation deliberately scanned before journal proof is attributed exactly once", () => Fixture((p, s) =>
         {
             var root = Path.Combine(p, "observed");
             Directory.CreateDirectory(root);
@@ -157,7 +157,7 @@ static class FixRoundTests
             s.ApplyJournalBatch([observed], [], [observed.FileId], DateTimeOffset.Now, new(journal.VolumeId, state.JournalId.ToString(), next));
             Check(s.QueryReport(first.AddSeconds(-1), DateTimeOffset.Now).AddedBytes == observed.AllocatedBytes, "native scan-first creation not counted once");
         })));
-        tests.Add(("initial baseline held writer close summary never creates new allocation", () => Fixture((p, s) =>
+        journalTests.Add(("initial baseline held writer close summary never creates new allocation", () => Fixture((p, s) =>
         {
             var root = Path.Combine(p, "observed");
             Directory.CreateDirectory(root);
@@ -189,7 +189,7 @@ static class FixRoundTests
         }
 
         )
-            tests.Add(($"active degradation boot recovery requires proven session change ({currentBoot ?? "unavailable"})", () => Fixture((p, s) =>
+            journalTests.Add(($"active degradation boot recovery requires proven session change ({currentBoot ?? "unavailable"})", () => Fixture((p, s) =>
             {
                 var root = Path.Combine(p, "observed");
                 Directory.CreateDirectory(root);
@@ -248,7 +248,7 @@ static class FixRoundTests
             Check(r.AddedBytes == 190 && r.ReleasedBytes == 40, "deleted provenance lost or replayed");
             Check(r.Files.Where(x => x.Kind == "creation-confirmed").All(x => x.At >= t.AddSeconds(1)), "proof retroactively dated");
         })));
-        tests.Add(("ordinary native IOException preserves collection and independent sampling", () => Fixture((p, s) =>
+        journalTests.Add(("ordinary native IOException preserves collection and independent sampling", () => Fixture((p, s) =>
         {
             var root = Path.Combine(p, "observed");
             Directory.CreateDirectory(root);
@@ -316,7 +316,7 @@ static class FixRoundTests
         }
 
         )
-            tests.Add(($"active continuity remains degraded after {corruption} and repair scan", () => Fixture((p, s) =>
+            journalTests.Add(($"active continuity remains degraded after {corruption} and repair scan", () => Fixture((p, s) =>
             {
                 var root = Path.Combine(p, "observed");
                 Directory.CreateDirectory(root);

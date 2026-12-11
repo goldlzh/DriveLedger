@@ -130,29 +130,37 @@ public static class NativeMetadata
     // Handles, not names, anchor traversal. Each depth owns one bounded native page.
     public static IEnumerable<FileObservation> Walk(string root, Action<Exception> error, CancellationToken token,
         string? excludedDirectory = null, string? requiredVolume = null)
+        => Walk(root, (_, _, exception) => { if (exception is not null) error(exception); }, token, excludedDirectory, requiredVolume);
+
+    internal static IEnumerable<FileObservation> Walk(string root, Action<string, string?, Exception?> skipped, CancellationToken token,
+        string? excludedDirectory, string? requiredVolume)
     {
+        root = Accounting.NormalizePath(Path.GetFullPath(root));
         SafeFileHandle? opened = null;
         FileObservation rootItem;
         string volume;
         try
         {
             token.ThrowIfCancellationRequested();
-            opened = Open(Path.GetFullPath(root), 1);
+            opened = Open(root, 1);
             rootItem = Read(opened, root);
             volume = HandleVolume(opened);
             if (requiredVolume is not null && !string.Equals(volume, requiredVolume, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Scan root resolved on a different volume.");
+            if (requiredVolume is not null && (!rootItem.IsDirectory || rootItem.IsReparsePoint ||
+                !rootItem.Paths.Contains(root, StringComparer.OrdinalIgnoreCase)))
+                throw new IOException("Scan root did not resolve to the requested directory.");
         }
         catch (Exception exception) when (exception is Win32Exception or IOException or UnauthorizedAccessException)
         {
             opened?.Dispose();
-            error(exception);
+            skipped(root, null, exception);
             yield break;
         }
         using var rootHandle = opened;
         var stack = new Stack<DirectoryFrame>();
         if (rootItem.IsDirectory && !rootItem.IsReparsePoint)
-            stack.Push(new DirectoryFrame(rootHandle, ownsHandle: false));
+            stack.Push(new DirectoryFrame(rootHandle, root, rootItem.FileId, ownsHandle: false));
         try
         {
             yield return rootItem;
@@ -164,9 +172,10 @@ public static class NativeMetadata
                 {
                     entry = stack.Peek().Next();
                 }
-                catch (Exception exception)when (exception is Win32Exception or IOException)
+                catch (Exception exception)when (exception is Win32Exception or IOException or UnauthorizedAccessException)
                 {
-                    error(exception);
+                    var frame = stack.Peek();
+                    skipped(frame.Path, frame.FileId, exception);
                     stack.Pop().Dispose();
                     continue;
                 }
@@ -187,18 +196,23 @@ public static class NativeMetadata
                         throw new IOException("Directory entry resolved outside its anchored volume");
                     if (excludedDirectory is not null && item.Paths.All(path => Accounting.IsWithin(path, excludedDirectory)))
                     {
+                        foreach (var path in item.Paths) skipped(path, item.FileId, null);
                         item = null;
                         continue;
                     }
                     if (item.IsDirectory && !item.IsReparsePoint)
                     {
-                        stack.Push(new DirectoryFrame(child, ownsHandle: true));
+                        stack.Push(new DirectoryFrame(child, item.Paths[0], item.FileId, ownsHandle: true));
                         child = null; // The frame now owns the stable handle, before yielding.
                     }
+                    else if (item.IsDirectory)
+                        skipped(item.Paths[0], item.FileId, null);
                 }
                 catch (Exception exception)when (exception is Win32Exception or IOException or UnauthorizedAccessException)
                 {
-                    error(exception);
+                    // The name from this anchored directory page is only a coverage boundary.
+                    // Keep opening and enumerating children by handle, even after a rename.
+                    skipped(Path.Combine(stack.Peek().Path, entry.Name), Identity(volume, entry.Reference), exception);
                     item = null;
                 }
                 finally
@@ -214,6 +228,50 @@ public static class NativeMetadata
         {
             foreach (var frame in stack)
                 frame.Dispose();
+        }
+    }
+
+    internal static SafeFileHandle? TryOpenScanAnchor(string root, string volume)
+    {
+        SafeFileHandle? anchor = null;
+        try
+        {
+            anchor = Open(root);
+            if (!string.Equals(HandleVolume(anchor), volume, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Scan anchor changed volume.");
+            var id = new byte[24];
+            if (!Native.GetFileInformationByHandleEx(anchor, 18, id, (uint)id.Length))
+                throw Error();
+            // Make sure this volume supports the exact descriptor and access mode of our probes.
+            using var control = OpenReference(anchor, BinaryPrimitives.ReadUInt64LittleEndian(id.AsSpan(8)), 0);
+            return anchor;
+        }
+        catch (Exception exception) when (exception is Win32Exception or IOException or UnauthorizedAccessException)
+        {
+            anchor?.Dispose();
+            return null;
+        }
+    }
+
+    internal static bool IsMissingReference(SafeFileHandle anchor, string volume, string fileId)
+    {
+        Span<byte> id = stackalloc byte[16];
+        if (fileId.Length != volume.Length + 32 || !fileId.StartsWith(volume, StringComparison.OrdinalIgnoreCase) ||
+            Convert.FromHexString(fileId.AsSpan(volume.Length), id, out _, out _) != System.Buffers.OperationStatus.Done ||
+            BinaryPrimitives.ReadUInt64LittleEndian(id[8..]) != 0)
+            return false;
+        var reference = BinaryPrimitives.ReadUInt64LittleEndian(id);
+        if (reference == 0) return false;
+        try
+        {
+            // Open the object itself by ID without reading its data or following reparse points.
+            using var handle = OpenReference(anchor, reference, 0);
+            return false;
+        }
+        catch (Win32Exception error)
+        {
+            // NTFS returns ERROR_INVALID_PARAMETER for a deleted/stale sequence number.
+            return error.NativeErrorCode is 2 or 3 or 87;
         }
     }
 
@@ -253,9 +311,11 @@ public static class NativeMetadata
         return path[..(end + 2)];
     }
 
-    sealed record DirectoryEntry(ulong Reference, bool IsDirectory);
-    sealed class DirectoryFrame(SafeFileHandle handle, bool ownsHandle) : IDisposable
+    sealed record DirectoryEntry(ulong Reference, string Name, bool IsDirectory);
+    sealed class DirectoryFrame(SafeFileHandle handle, string path, string fileId, bool ownsHandle) : IDisposable
     {
+        public string Path { get; } = path;
+        public string FileId { get; } = fileId;
         readonly byte[] buffer = new byte[65536];
         int offset = -1;
         bool exhausted;
@@ -293,7 +353,7 @@ public static class NativeMetadata
                 var attributes = BinaryPrimitives.ReadUInt32LittleEndian(record[56..]);
                 offset = next == 0 ? -1 : checked(offset + (int)next);
                 if (name is not ("." or ".."))
-                    return new DirectoryEntry(reference, (attributes & 16) != 0);
+                    return new DirectoryEntry(reference, name, (attributes & 16) != 0);
             }
 
             return null;

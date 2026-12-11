@@ -7,6 +7,7 @@ FileObservation F(string id, long? size, params string[] paths) => new(id, paths
 ReportSnapshot Report(MonitorStore s) => s.QueryReport(start, start.AddDays(100));
 void Eq<T>(T expected, T actual) { if (!EqualityComparer<T>.Default.Equals(expected, actual)) throw new Exception($"expected {expected}, got {actual}"); }
 void Baseline(MonitorStore s) => s.ApplyBatch([F("A", 100, @"C:\old\a")], [], start, baseline: true, scanId: "base");
+StorageTests.Register(tests, start);
 tests.Add(("dashboard root summaries and direct files support the selected drive", s =>
 {
     s.ApplyBatch([F("direct", 48, @"D:\direct.bin"), F("nested", 92, @"D:\Folder\nested.bin")], [], start.AddMinutes(1));

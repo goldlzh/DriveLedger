@@ -1,10 +1,12 @@
 using System.Buffers.Binary;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using DriveLedger.Core;
 using DriveLedger.Windows;
 
 var tests = new List<(string, Action)>();
+var journalTests = new List<(string, Action)>();
 void Check(bool value)
 {
     if (!value)
@@ -135,8 +137,9 @@ tests.Add(("actual sparse and compressed allocation differs from logical size", 
     Check(b.LogicalBytes == 1024 * 1024 && b.AllocatedBytes < 1024 * 1024);
     Console.WriteLine($"MEASURE sparse {a.AllocatedBytes}/{a.LogicalBytes}; compressed {b.AllocatedBytes}/{b.LogicalBytes}");
 })));
-CollectorTests.Register(tests);
-FixRoundTests.Register(tests);
+CollectorTests.Register(tests, journalTests);
+CoverageTests.Register(tests);
+FixRoundTests.Register(tests, journalTests);
 tests.Add(("directory replaced after yield never traverses replacement junction", () => Fixture(p =>
 {
     var root = Path.Combine(p, "root");
@@ -160,6 +163,17 @@ tests.Add(("directory replaced after yield never traverses replacement junction"
         Check(NativeFixture.RemoveDirectory(root));
     }
 })));
+using var identity = WindowsIdentity.GetCurrent();
+var skipJournal = Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true" &&
+    !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+if (skipJournal)
+{
+    foreach (var (name, _) in journalTests)
+        Console.WriteLine($"SKIP {name} (USN journal requires elevation on this runner)");
+}
+else
+    tests.AddRange(journalTests);
+
 var failed = 0;
 foreach (var(name, test)in tests)
 {
@@ -175,7 +189,7 @@ foreach (var(name, test)in tests)
     }
 }
 
-Console.WriteLine($"{tests.Count - failed}/{tests.Count} native passed");
+Console.WriteLine($"{tests.Count - failed}/{tests.Count} native passed, {(skipJournal ? journalTests.Count : 0)} skipped");
 return failed == 0 ? 0 : 1;
 static class NativeFixture
 {

@@ -1,0 +1,34 @@
+name: Windows CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - name: Build Release
+        id: build
+        run: dotnet build DriveLedger.slnx -c Release
+      - name: Core tests
+        run: dotnet run --project tests/DriveLedger.Tests -c Release --no-build
+      - name: Native tests
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        shell: pwsh
+        run: |
+          # Real journal fixtures must be on the monitored C: volume. The checkout can be on D:.
+          $nativeTests = Resolve-Path 'tests/DriveLedger.NativeTests/bin/Release/net10.0-windows/DriveLedger.NativeTests.exe'
+          $fixture = Join-Path $env:LOCALAPPDATA 'Temp/DriveLedger-CI'
+          New-Item -ItemType Directory -Force -Path $fixture | Out-Null
+          Set-Location -LiteralPath $fixture
+          & $nativeTests.Path
+          exit $LASTEXITCODE
+      - name: App tests
+        if: "!cancelled() && steps.build.outcome == 'success'"
+        run: dotnet run --project tests/DriveLedger.AppTests -c Release --no-build

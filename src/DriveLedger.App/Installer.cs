@@ -115,13 +115,13 @@ public static class Installer
             {
                 var exe = Path.Combine(plan.AppDir, "DriveLedger.App.exe");
                 var command = $"\"{exe}\" --service --data-dir \"{plan.DataDir}\" --owner-sid {sid}";
-                Run("sc.exe", "create", Name, "binPath=", command, "start=", "auto", "obj=", "LocalSystem", "DisplayName=", "C盘空间账本采集服务");
+                Run("sc.exe", "create", Name, "binPath=", command, "start=", "auto", "obj=", "LocalSystem", "DisplayName=", "空间账本采集服务");
                 using (var startup = Registry.Users.CreateSubKey(sid + @"\Software\Microsoft\Windows\CurrentVersion\Run"))
                     startup.SetValue(Name, $"\"{exe}\" --data-dir \"{plan.DataDir}\"");
                 CreateShortcut(session, exe, plan.DataDir);
             },
             start: () => Run("sc.exe", "start", Name),
-            notify: () => MessageBox.Show("安装完成。后台采集已启动。请从桌面“C盘空间账本”快捷方式打开普通权限界面。首次索引可能需要较长时间。", "C盘空间账本"),
+            notify: () => MessageBox.Show("安装完成。后台采集已启动。请通过桌面快捷方式打开普通权限界面。首次索引可能需要较长时间。", "空间账本"),
             shortcut: ShortcutPath(sid));
     }
 
@@ -146,7 +146,7 @@ public static class Installer
             session.RemoveShortcut();
             session.RemovePayloads(Environment.ProcessPath!);
         }
-        MessageBox.Show("服务和开机入口已移除，Data 历史数据已保留。若卸载程序本身位于 App 内，可在关闭后手动删除 App 文件夹。", "C盘空间账本");
+        MessageBox.Show("服务和开机入口已移除，Data 历史数据已保留。若卸载程序本身位于 App 内，可在关闭后手动删除 App 文件夹。", "空间账本");
     }
     static System.Collections.Generic.IEnumerable<string> EnumeratePayload(string root)
     {
