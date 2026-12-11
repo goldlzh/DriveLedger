@@ -7,6 +7,17 @@ FileObservation F(string id, long? size, params string[] paths) => new(id, paths
 ReportSnapshot Report(MonitorStore s) => s.QueryReport(start, start.AddDays(100));
 void Eq<T>(T expected, T actual) { if (!EqualityComparer<T>.Default.Equals(expected, actual)) throw new Exception($"expected {expected}, got {actual}"); }
 void Baseline(MonitorStore s) => s.ApplyBatch([F("A", 100, @"C:\old\a")], [], start, baseline: true, scanId: "base");
+tests.Add(("dashboard root summaries and direct files support the selected drive", s =>
+{
+    s.ApplyBatch([F("direct", 48, @"D:\direct.bin"), F("nested", 92, @"D:\Folder\nested.bin")], [], start.AddMinutes(1));
+    var report = s.QueryDashboard(start, start.AddMinutes(2), loadFiles: true, drive: 'd');
+    Eq(@"D:\Folder", report.Folders.Single().Path);
+    Eq(@"D:\direct.bin", report.Files.Single().Path);
+    Eq(140L, report.AddedBytes);
+    var sources = s.QueryDashboardSources(start, start.AddMinutes(2), null, true, 'D');
+    Eq(report.Folders.Single(), sources.Folders.Single());
+    Eq(report.Files.Single().FileId, sources.Files.Single().FileId);
+}));
 tests.Add(("dashboard loads immediate directory totals and only requested direct file details", s =>
 {
     s.ApplyBatch([F("a", 200, @"C:\数据\直读.bin"), F("b", 300, @"C:\数据\子目录\内部.bin"),

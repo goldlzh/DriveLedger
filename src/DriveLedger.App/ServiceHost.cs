@@ -1,5 +1,7 @@
 using System;
+using System.ComponentModel;
 using System.IO;
+using System.Linq;
 using System.Security.Principal;
 using System.ServiceProcess;
 using System.Threading;
@@ -14,13 +16,49 @@ public static class CollectionHost
     {
         if (!Directory.Exists(Path.GetPathRoot(options.DataDir))) throw new IOException("数据盘不可用；未改用 C 盘。");
         Directory.CreateDirectory(options.DataDir);
-        var store = new MonitorStore(Path.Combine(options.DataDir, "ledger.db"));
+        if (options.FixtureRoot is not null)
+        {
+            await CollectDriveAsync(options, options.Drive, cancellationToken);
+            return;
+        }
+
+        var drives = VolumeSettings.Read(options.DataDir);
+        await Task.WhenAll(drives.Select(drive =>
+            Task.Run(() => KeepCollectingAsync(options, drive, cancellationToken), cancellationToken)));
+    }
+
+    static async Task KeepCollectingAsync(Options options, char drive, CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                await CollectDriveAsync(options, drive, token);
+            }
+            catch (Exception error) when (error is IOException or Win32Exception or NotSupportedException or
+                UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
+            {
+                // This drive's history and collector status remain independent of every other drive.
+                System.Diagnostics.Trace.TraceError($"{drive}: {error.Message}");
+            }
+            if (!token.IsCancellationRequested)
+                await Task.Delay(TimeSpan.FromSeconds(20), token);
+        }
+    }
+
+    static async Task CollectDriveAsync(Options options, char drive, CancellationToken cancellationToken)
+    {
+        var volume = Accounting.DriveRoot(drive);
+        var store = new MonitorStore(VolumeSettings.DatabasePath(options.DataDir, drive));
         store.Initialize();
         var sid = options.Sid ?? WindowsIdentity.GetCurrent().User!.Value;
-        var collector = new Collector(store, new CollectorOptions(SampleInterval: TimeSpan.FromSeconds(options.SampleSeconds), JournalInterval: TimeSpan.FromSeconds(options.PollSeconds), FixtureScanRoot: options.FixtureRoot, InstallAccountSid: sid));
+        var excludeData = Accounting.IsWithin(options.DataDir, volume) ? options.DataDir : null;
+        var collector = new Collector(store, new CollectorOptions(Volume: volume,
+            SampleInterval: TimeSpan.FromSeconds(options.SampleSeconds), JournalInterval: TimeSpan.FromSeconds(options.PollSeconds),
+            FixtureScanRoot: options.FixtureRoot, InstallAccountSid: sid, ExcludedRoot: excludeData));
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var collecting = collector.RunAsync(lifetime.Token);
-        var pipe = new ControlPipeServer(collector, store, sid, options.Pipe).RunAsync(lifetime.Token);
+        var pipe = new ControlPipeServer(collector, store, sid, VolumeSettings.PipeName(options, drive)).RunAsync(lifetime.Token);
         try
         {
             var first = await Task.WhenAny(collecting, pipe);

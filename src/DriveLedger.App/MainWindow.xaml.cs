@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     ReportSnapshot? report;
     (DateTimeOffset From, DateTimeOffset To)? requestedWindow;
     DiskCandle? selectedCandle;
+    char currentDrive;
     string? displayedFolder;
     string? folder;
     bool exiting;
@@ -31,6 +32,8 @@ public partial class MainWindow : Window
     {
         this.options = options;
         InitializeComponent();
+        ReloadDrives(options.Drive);
+        DriveSettingsButton.IsEnabled = options.FixtureRoot is null && Installer.CanConfigure(options.DataDir);
         FromDate.SelectedDate = DateTime.Today;
         ToDate.SelectedDate = DateTime.Today;
         tray = new Forms.NotifyIcon { Text = "C盘空间账本", Icon = System.Drawing.SystemIcons.Information, Visible = true };
@@ -69,6 +72,7 @@ public partial class MainWindow : Window
         if (requestedWindow != (from, to)) selectedCandle = null;
         requestedWindow = (from, to);
         var selectedFolder = folder;
+        var drive = currentDrive;
         var source = selectedCandle;
         var loadFiles = Sources.SelectedIndex == 1;
         await refreshGate.WaitAsync();
@@ -81,10 +85,10 @@ public partial class MainWindow : Window
             var next = await Task.Run(() =>
             {
                 if (existing is null)
-                    return Viewer.ReadDashboard(options.DataDir, from, to, selectedFolder, loadFiles, source);
+                    return Viewer.ReadDashboard(options.DataDir, from, to, selectedFolder, loadFiles, source, drive);
                 var scopedFrom = source?.Start ?? (existing.DiskDeltaBytes.HasValue ? existing.FirstObservation!.At : from);
                 var scopedTo = source?.End ?? (existing.DiskDeltaBytes.HasValue ? existing.LastObservation!.At : to);
-                var scoped = Viewer.ReadSources(options.DataDir, scopedFrom, scopedTo, selectedFolder, loadFiles);
+                var scoped = Viewer.ReadSources(options.DataDir, scopedFrom, scopedTo, selectedFolder, loadFiles, drive);
                 return scoped is null ? null : existing with
                 {
                     Folders = scoped.Folders,
@@ -97,8 +101,8 @@ public partial class MainWindow : Window
             {
                 DiskTotal.Text = FileTotal.Text = UnknownTotal.Text = "未知";
                 GrossTotal.Text = "等待采集";
-                StatusText.Text = "尚无数据库。请运行安装命令建立后台服务；此查看器不会创建数据库或申请管理员权限。";
-                WindowText.Text = "数据目录：" + options.DataDir + "（数据盘不可用时不会改用 C 盘）";
+                StatusText.Text = $"{drive}: 尚无账本。请确认后台服务已经启动，首次启用新盘时需要建立索引。";
+                WindowText.Text = "数据目录 " + options.DataDir;
                 ClearReport();
                 return;
             }
@@ -120,7 +124,7 @@ public partial class MainWindow : Window
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(1));
             try
             {
-                var live = await ControlPipeClient.SendAsync(ControlCommand.Status, deadline.Token, options.Pipe);
+                var live = await ControlPipeClient.SendAsync(ControlCommand.Status, deadline.Token, VolumeSettings.PipeName(options, drive));
                 if (version == requestVersion) StatusText.Text += live.Success ? " · 通信正常" : " · 服务拒绝请求：" + live.Error;
             }
             catch (Exception e) when (e is IOException or OperationCanceledException or UnauthorizedAccessException)
@@ -152,7 +156,7 @@ public partial class MainWindow : Window
         WindowText.Text = $"实际比较：{Time(r.FirstObservation?.At)} → {Time(r.LastObservation?.At)}。" + (r.DiskDeltaBytes is null ? "有效磁盘样本不足或卷身份不同，磁盘变化未知。" : "正数为多占用，负数为释放。") + "\n" + Explain(r.Status.Message);
         Folders.ItemsSource = folderRows;
         ParentFolder.IsEnabled = displayedFolder is not null;
-        FolderText.Text = (displayedFolder ?? @"C:\") + $" · {r.Folders.Count:N0} 个直属子目录。双击下钻，子目录数字已含其内部变化。";
+        FolderText.Text = (displayedFolder ?? Accounting.DriveRoot(currentDrive)) + $" · {r.Folders.Count:N0} 个直属子目录。双击下钻，子目录数字已含其内部变化。";
         Files.ItemsSource = fileRows;
         FileInfo.Clear();
         DetailText.Text = loadFiles
@@ -185,13 +189,15 @@ public partial class MainWindow : Window
     async Task Send(ControlCommand command)
     {
         var label = command switch { ControlCommand.Pause => "暂停", ControlCommand.Resume => "恢复", ControlCommand.Rescan => "核对", _ => "控制" };
-        StatusText.Text = "正在发送" + label + "请求…";
+        var drive = currentDrive;
+        StatusText.Text = $"正在发送 {drive}: 的{label}请求…";
         try
         {
-            var result = await ControlPipeClient.SendAsync(command, pipeName: options.Pipe);
+            var result = await ControlPipeClient.SendAsync(command, pipeName: VolumeSettings.PipeName(options, drive));
             if (!result.Success) throw new IOException(result.Error);
+            if (drive != currentDrive) return;
             await RefreshAsync();
-            StatusText.Text += " · " + label + "请求已接收，状态将在采集周期内更新。";
+            if (drive == currentDrive) StatusText.Text += " · " + label + "请求已接收，状态将在采集周期内更新。";
         }
         catch (Exception e) { MessageBox.Show("服务控制失败：" + e.Message + "\n请检查后台服务是否运行。", "C盘空间账本"); }
     }
@@ -224,18 +230,18 @@ public partial class MainWindow : Window
     }
     async void ExportClick(object sender, RoutedEventArgs e)
     {
-        if (report is null) { MessageBox.Show("尚无可导出的统计。", "C盘空间账本"); return; }
-        var dialog = new Microsoft.Win32.SaveFileDialog { Filter = "CSV 文件|*.csv", FileName = "C盘空间账本.csv" };
-        if (dialog.ShowDialog(this) != true) return;
-        if (report is not { } current) return;
+        if (report is not { } current) { MessageBox.Show("尚无可导出的统计。", "C盘空间账本"); return; }
+        var drive = currentDrive;
         var exportFrom = displayedSource?.Start ?? current.From;
         var exportTo = displayedSource?.End ?? current.To;
         var exportFolder = displayedFolder;
+        var dialog = new Microsoft.Win32.SaveFileDialog { Filter = "CSV 文件|*.csv", FileName = $"{drive}盘空间账本.csv" };
+        if (dialog.ShowDialog(this) != true) return;
         try
         {
             await Task.Run(() =>
             {
-                var snapshot = Viewer.Read(options.DataDir, exportFrom, exportTo, exportFolder)
+                var snapshot = Viewer.Read(options.DataDir, exportFrom, exportTo, exportFolder, drive)
                     ?? throw new IOException("账本数据库不可用。");
                 using var writer = new StreamWriter(dialog.FileName, false, new UTF8Encoding(true));
                 Viewer.Export(snapshot, writer);

@@ -23,9 +23,10 @@ public static class Program
                     break;
                 case "install": Installer.Install(options); break;
                 case "uninstall": Installer.Uninstall(); break;
+                case "configure-drives": Installer.ConfigureDrives(options.Drives!); break;
                 case "diagnose":
-                    var report = Viewer.Read(options.DataDir, DateTimeOffset.Now.AddDays(-30), DateTimeOffset.Now);
-                    WriteJson(options.Output, new { Success = true, DataDirectory = options.DataDir, DatabaseExists = report is not null, Report = report });
+                    var report = Viewer.Read(options.DataDir, DateTimeOffset.Now.AddDays(-30), DateTimeOffset.Now, drive: options.Drive);
+                    WriteJson(options.Output, new { Success = true, Drive = options.Drive, DataDirectory = options.DataDir, DatabaseExists = report is not null, Report = report });
                     break;
                 default:
                     using (var instance = ViewerInstance.Acquire(ViewerInstance.ScopeFor(options)))
@@ -43,7 +44,7 @@ public static class Program
         catch (Exception error)
         {
             if (options?.Mode == "diagnose") WriteJson(options.Output, new { Success = false, Error = error.Message });
-            else if (args.Length == 0 || Array.Exists(args, a => a is "--install" or "--uninstall"))
+            else if (args.Length == 0 || Array.Exists(args, a => a is "--install" or "--uninstall" or "--configure-drives"))
                 MessageBox.Show(error.Message, "C盘空间账本", MessageBoxButton.OK, MessageBoxImage.Error);
             else if (options?.Output is { } output) WriteJson(output, new { Success = false, Error = error.Message });
             return 1;

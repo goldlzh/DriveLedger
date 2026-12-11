@@ -7,26 +7,26 @@ public sealed partial class MonitorStore
     public const int DashboardFileLimit = 500;
 
     public ReportSnapshot QueryReport(DateTimeOffset from, DateTimeOffset to, string? folder = null) =>
-        ReadReport(from, to, folder, compact: false, loadFiles: true, null, null);
+        ReadReport(from, to, folder, compact: false, loadFiles: true, null, null, 'C');
 
     public ReportSnapshot QueryDashboard(DateTimeOffset from, DateTimeOffset to, string? folder = null,
-        bool loadFiles = false, DateTimeOffset? sourceFrom = null, DateTimeOffset? sourceTo = null) =>
-        ReadReport(from, to, folder, compact: true, loadFiles, sourceFrom, sourceTo);
+        bool loadFiles = false, DateTimeOffset? sourceFrom = null, DateTimeOffset? sourceTo = null, char drive = 'C') =>
+        ReadReport(from, to, folder, compact: true, loadFiles, sourceFrom, sourceTo, drive);
 
-    public ReportSources QueryDashboardSources(DateTimeOffset from, DateTimeOffset to, string? folder, bool loadFiles)
+    public ReportSources QueryDashboardSources(DateTimeOffset from, DateTimeOffset to, string? folder, bool loadFiles, char drive = 'C')
     {
         if (to < from) throw new ArgumentException("End precedes start.");
         using var c = Open();
         Execute(c, null, "PRAGMA temp_store=FILE");
         using var t = c.BeginTransaction(deferred: true);
         var sources = ReadSources(c, t, from.ToUnixTimeMilliseconds(), to.ToUnixTimeMilliseconds(),
-            folder is null ? null : Accounting.NormalizePath(folder), compact: true, loadFiles);
+            folder is null ? null : Accounting.NormalizePath(folder), compact: true, loadFiles, drive);
         t.Commit();
         return sources;
     }
 
     ReportSnapshot ReadReport(DateTimeOffset from, DateTimeOffset to, string? folder, bool compact, bool loadFiles,
-        DateTimeOffset? sourceFrom, DateTimeOffset? sourceTo)
+        DateTimeOffset? sourceFrom, DateTimeOffset? sourceTo, char drive)
     {
         if (to < from) throw new ArgumentException("End precedes start."); folder = folder is null ? null : Accounting.NormalizePath(folder);
         if (sourceFrom < from || sourceTo > to || sourceFrom > sourceTo)
@@ -80,7 +80,7 @@ public sealed partial class MonitorStore
         if (attributedFrom != from || attributedTo != to) notes.Add(new("observation-window", "Attribution is restricted to actual disk endpoints.", attributedFrom, attributedTo));
         var detailFrom = (sourceFrom ?? attributedFrom).ToUnixTimeMilliseconds();
         var detailTo = (sourceTo ?? attributedTo).ToUnixTimeMilliseconds();
-        var sources = ReadSources(c, t, detailFrom, detailTo, folder, compact, loadFiles);
+        var sources = ReadSources(c, t, detailFrom, detailTo, folder, compact, loadFiles, drive);
         long added,released;
         using(var cmd=Command(c,t,"SELECT COALESCE(SUM(added),0),COALESCE(SUM(released),0) FROM volume_deltas WHERE at>$0 AND at<=$1",attributedFrom.ToUnixTimeMilliseconds(),attributedTo.ToUnixTimeMilliseconds()))
         using(var r=cmd.ExecuteReader()){r.Read();added=r.GetInt64(0);released=r.GetInt64(1);}
@@ -90,9 +90,9 @@ public sealed partial class MonitorStore
     }
 
     static ReportSources ReadSources(SqliteConnection c, SqliteTransaction t, long detailFrom, long detailTo,
-        string? folder, bool compact, bool loadFiles)
+        string? folder, bool compact, bool loadFiles, char drive)
     {
-        var scope = folder ?? @"C:\";
+        var scope = folder ?? Accounting.DriveRoot(drive);
         var folders = new List<FolderChange>();
         var folderSql = compact ? """
             SELECT path,SUM(added),SUM(released),SUM(moved_in),SUM(moved_out) FROM directory_deltas

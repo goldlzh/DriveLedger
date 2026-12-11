@@ -27,6 +27,25 @@ Check("cold viewer never creates directory or DB", () => {
 Check("unavailable data does not fall back", () => {
     Assert(Viewer.Read(@"Z:\DriveLedger-unavailable", DateTimeOffset.Now.AddDays(-1), DateTimeOffset.Now) is null);
 });
+Check("separate drive ledgers preserve the original C database and cannot fall back to it", () =>
+{
+    var directory = Path.Combine(root, "separate-ledgers");
+    Directory.CreateDirectory(directory);
+    var now = DateTimeOffset.Now;
+    var c = new MonitorStore(Path.Combine(directory, "ledger.db"));
+    c.Initialize();
+    c.ApplyBatch([new("c", [@"C:\c.bin"], 17, 17)], [], now);
+    Assert(Viewer.Read(directory, now.AddMinutes(-1), now.AddMinutes(1), drive: 'D') is null);
+    var d = new MonitorStore(Path.Combine(directory, "ledger-D.db"));
+    d.Initialize();
+    d.ApplyBatch([new("d", [@"D:\d.bin"], 53, 53)], [], now);
+    Assert(Viewer.Read(directory, now.AddMinutes(-1), now.AddMinutes(1))!.Files.Single().FileId == "c");
+    Assert(Viewer.Read(directory, now.AddMinutes(-1), now.AddMinutes(1), drive: 'D')!.Files.Single().FileId == "d");
+    Assert(Options.Parse(["--diagnose", "--drive", "d:"]).Drive == 'D');
+    Assert(Options.Parse(["--configure-drives", "--drives", "D,C,d:"]).Drives!.SequenceEqual(new[] { 'C', 'D' }));
+    Reject(() => Options.Parse(["--configure-drives", "--drives", @"D:\..\C"]));
+    Reject(() => Options.Parse(["--service", "--drives", "C,D"]));
+});
 Check("arguments isolate fixture pipe and reject conflicting modes", () => {
     Reject(() => Options.Parse(["--collect"]));
     Reject(() => Options.Parse(["--install", "--service"]));

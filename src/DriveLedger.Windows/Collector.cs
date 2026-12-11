@@ -4,7 +4,7 @@ using System.ComponentModel;
 using System.Text.Json;
 
 namespace DriveLedger.Windows;
-public sealed record CollectorOptions(string Volume = "C:\\", TimeSpan? SampleInterval = null, TimeSpan? JournalInterval = null, TimeSpan? ScanInterval = null, string? FixtureScanRoot = null, string? InstallAccountSid = null, int BatchSize = 256, TimeSpan? ScanBudget = null, TimeSpan? BatchDelay = null);
+public sealed record CollectorOptions(string Volume = "C:\\", TimeSpan? SampleInterval = null, TimeSpan? JournalInterval = null, TimeSpan? ScanInterval = null, string? FixtureScanRoot = null, string? InstallAccountSid = null, int BatchSize = 256, TimeSpan? ScanBudget = null, TimeSpan? BatchDelay = null, string? ExcludedRoot = null);
 public sealed class Collector
 {
     readonly MonitorStore store;
@@ -32,9 +32,9 @@ public sealed class Collector
         this.observe = observe;
         this.bootSessionProvider = bootSessionProvider ?? ReadBootSession;
         this.store = store;
-        this.options = options;
-        if (!string.Equals(options.Volume, "C:\\", StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("Only C NTFS is supported");
+        if (options.Volume is not { Length: 3 } || options.Volume[1..] != @":\")
+            throw new ArgumentException("A drive root is required.", nameof(options));
+        this.options = options with { Volume = Accounting.DriveRoot(options.Volume[0]) };
         if (options.BatchSize is < 1 or > 4096)
             throw new ArgumentOutOfRangeException(nameof(options));
         foreach (var interval in new[]
@@ -51,7 +51,10 @@ public sealed class Collector
         if (options.JournalInterval > TimeSpan.FromSeconds(60))
             throw new ArgumentOutOfRangeException(nameof(options));
         if (options.FixtureScanRoot is not null && !Accounting.IsWithin(Path.GetFullPath(options.FixtureScanRoot), options.Volume))
-            throw new ArgumentException("Fixture must be on C");
+            throw new ArgumentException("Fixture must be on the monitored drive.");
+        if (options.ExcludedRoot is not null &&
+            (!Accounting.IsWithin(options.ExcludedRoot, options.Volume) || options.ExcludedRoot.Length <= 3))
+            throw new ArgumentException("Excluded scope must be a directory on the monitored drive.");
     }
 
     public void Pause()
@@ -111,15 +114,17 @@ public sealed class Collector
         Task? sampler = null;
         try
         {
-            if (new DriveInfo(options.Volume).DriveFormat != "NTFS")
-                throw new NotSupportedException("C must be NTFS");
+            var drive = new DriveInfo(options.Volume);
+            if (drive.DriveType != DriveType.Fixed || !drive.IsReady || drive.DriveFormat != "NTFS")
+                throw new NotSupportedException($"{options.Volume} 必须是已连接的本地固定 NTFS 卷。");
+            var volumeId = NativeMetadata.VolumeId(options.Volume);
             store.Initialize();
             var previous = store.ReadCollectorStatus();
             if (previous.UpdatedAt is { } last)
                 store.AddCoverageGap("startup", "Collector was stopped", last, DateTimeOffset.Now);
             Status("初始化");
-            sampler = Task.Run(() => SampleLoop(stop.Token), stop.Token);
-            await IndexLoop(stop.Token);
+            sampler = Task.Run(() => SampleLoop(volumeId, stop.Token), stop.Token);
+            await IndexLoop(volumeId, stop.Token);
         }
         catch (OperationCanceledException)when (stop.IsCancellationRequested)
         {
@@ -158,7 +163,7 @@ public sealed class Collector
         }
     }
 
-    async Task SampleLoop(CancellationToken token)
+    async Task SampleLoop(string volumeId, CancellationToken token)
     {
         while (!token.IsCancellationRequested)
         {
@@ -166,7 +171,10 @@ public sealed class Collector
             {
                 try
                 {
-                    store.RecordDiskSample(NativeMetadata.Sample(options.Volume));
+                    var sample = NativeMetadata.Sample(options.Volume);
+                    if (!string.Equals(sample.VolumeId, volumeId, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("盘符对应的卷已更换。");
+                    store.RecordDiskSample(sample);
                     Volatile.Write(ref sampleError, null);
                 }
                 catch (Exception e)when (e is Win32Exception or IOException or Microsoft.Data.Sqlite.SqliteException)
@@ -188,26 +196,32 @@ public sealed class Collector
         }
     }
 
-    async Task IndexLoop(CancellationToken token)
+    async Task IndexLoop(string volumeId, CancellationToken token)
     {
         UsnJournal? journal = null;
         JournalState? state = null;
         var next = 0L;
         var scanInterval = options.ScanInterval ?? TimeSpan.FromDays(1);
         var nextScan = store.ReadNextScanAttemptAt() ?? DateTimeOffset.MinValue;
+        var cp = store.ReadCheckpoint();
+        if (cp is not null && !string.Equals(cp.VolumeId, volumeId, StringComparison.OrdinalIgnoreCase))
+        {
+            Status("初始化", false);
+            nextScan = DateTimeOffset.MinValue;
+        }
         try
         {
             try
             {
                 journal = new(options.Volume);
+                if (!string.Equals(journal.VolumeId, volumeId, StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("盘符对应的卷已更换。");
                 state = journal.Query();
                 RestoreActive(journal.VolumeId, state.JournalId);
                 // Durable active continuity state must precede even an empty journal checkpoint.
                 PersistActive(journal.VolumeId, state.JournalId);
-                var cp = store.ReadCheckpoint();
-                if (cp is not null && cp.VolumeId != journal.VolumeId)
-                    Status("初始化", false);
-                if (cp is not null && cp.VolumeId == journal.VolumeId && cp.JournalId == state.JournalId.ToString() && cp.NextUsn >= Math.Max(state.FirstUsn, state.LowestValidUsn) && cp.NextUsn <= state.NextUsn)
+                if (cp is not null && string.Equals(cp.VolumeId, journal.VolumeId, StringComparison.OrdinalIgnoreCase) &&
+                    cp.JournalId == state.JournalId.ToString() && cp.NextUsn >= Math.Max(state.FirstUsn, state.LowestValidUsn) && cp.NextUsn <= state.NextUsn)
                 {
                     next = cp.NextUsn;
                     if (store.ReadCollectorStatus().BaselineReady && store.ReadLastCompletedScan() is { } completed)
@@ -233,6 +247,7 @@ public sealed class Collector
             while (true)
             {
                 token.ThrowIfCancellationRequested();
+                VerifyVolume(volumeId);
                 DrainPauses();
                 if (Paused)
                 {
@@ -267,7 +282,7 @@ public sealed class Collector
                     bool complete;
                     try
                     {
-                        complete = await Scan(id, baseline, token, () =>
+                        complete = await Scan(id, baseline, volumeId, token, () =>
                         {
                             if (journal is null || state is null)
                                 return true;
@@ -313,6 +328,7 @@ public sealed class Collector
                     }
 
                     // Initial and partial scans remain explicitly covered even after current status becomes ready.
+                    VerifyVolume(volumeId);
                     store.CompleteScan(id, DateTimeOffset.Now, complete, baseline);
                     if (baseline || !complete)
                         store.AddCoverageGap(baseline ? "initial-baseline" : "incomplete-scan", "Metadata coverage interval; unavailable paths remain unknown", start, DateTimeOffset.Now);
@@ -362,7 +378,13 @@ public sealed class Collector
         }
     }
 
-    async Task<bool> Scan(string scanId, bool baseline, CancellationToken token, Func<bool> refresh)
+    void VerifyVolume(string volumeId)
+    {
+        if (!string.Equals(NativeMetadata.VolumeId(options.Volume), volumeId, StringComparison.OrdinalIgnoreCase))
+            throw new IOException("盘符对应的卷已更换。");
+    }
+
+    async Task<bool> Scan(string scanId, bool baseline, string volumeId, CancellationToken token, Func<bool> refresh)
     {
         var complete = true;
         var batch = new List<FileObservation>(options.BatchSize);
@@ -372,7 +394,7 @@ public sealed class Collector
         {
             complete = false;
             failures++;
-        }, token))
+        }, token, options.ExcludedRoot, volumeId))
         {
             if (Paused || DateTimeOffset.Now > deadline)
             {
@@ -398,9 +420,15 @@ public sealed class Collector
         return complete;
     }
 
-    FileObservation Scope(FileObservation item) => options.FixtureScanRoot is null ? item : item with
+    bool HasScopeFilter => options.FixtureScanRoot is not null || options.ExcludedRoot is not null;
+
+    bool IsMonitoredPath(string path) =>
+        (options.FixtureScanRoot is null || Accounting.IsWithin(path, options.FixtureScanRoot)) &&
+        (options.ExcludedRoot is null || !Accounting.IsWithin(path, options.ExcludedRoot));
+
+    FileObservation Scope(FileObservation item) => !HasScopeFilter ? item : item with
     {
-        Paths = item.Paths.Where(p => Accounting.IsWithin(p, options.FixtureScanRoot)).ToArray()
+        Paths = item.Paths.Where(IsMonitoredPath).ToArray()
     };
     sealed record ActiveState(string VolumeId, ulong JournalId, ulong[]? References, string? BootSession = null, DateTimeOffset? DegradedSince = null);
     string? activeJson;
@@ -631,14 +659,14 @@ public sealed class Collector
 
     bool CreationIsInScope(UsnJournal journal, UsnRecord record)
     {
-        if (options.FixtureScanRoot is null)
+        if (!HasScopeFilter)
             return true;
         // Proof-only rows must obey the same fixture boundary as readable observations.
         // Parent metadata can scope creation even when the new object's first read races.
         try
         {
             var parent = journal.Resolve(record.ParentReference);
-            return parent.Paths.Any(path => Accounting.IsWithin(Path.Combine(path, record.Name), options.FixtureScanRoot));
+            return parent.Paths.Any(path => IsMonitoredPath(Path.Combine(path, record.Name)));
         }
         catch (Exception exception) when (exception is Win32Exception or IOException or UnauthorizedAccessException)
         {

@@ -5,12 +5,15 @@ using System.Text;
 using System.Security.Principal;
 using DriveLedger.Core;
 namespace DriveLedger.App;
-public sealed record Options(string Mode, string DataDir, string? FixtureRoot, string Pipe, string? Sid, string? Output, double Seconds, double SampleSeconds, double PollSeconds)
+public sealed record Options(string Mode, string DataDir, string? FixtureRoot, string Pipe, string? Sid, string? Output,
+    double Seconds, double SampleSeconds, double PollSeconds, char Drive = 'C', char[]? Drives = null)
 {
     public static Options Parse(string[] args)
     {
         string mode = "gui", data = @"D:\CDriveSpaceMonitor\Data", pipe = "DriveLedger.Control";
         string? fixture = null, sid = null, output = null;
+        char? drive = null;
+        char[]? drives = null;
         double seconds = 30, sample = 60, poll = 5;
         bool hasMode = false;
         bool explicitData = false;
@@ -19,10 +22,12 @@ public sealed record Options(string Mode, string DataDir, string? FixtureRoot, s
             string Value() => ++i < args.Length ? args[i] : throw new ArgumentException("参数缺少值");
             switch (args[i])
             {
-                case "--service": case "--collect": case "--install": case "--uninstall": case "--diagnose":
+                case "--service": case "--collect": case "--install": case "--uninstall": case "--diagnose": case "--configure-drives":
                     if (hasMode) throw new ArgumentException("只能指定一个运行模式");
                     hasMode = true; mode = args[i][2..]; break;
                 case "--data-dir": data = Full(Value()); explicitData = true; break;
+                case "--drive": drive = VolumeSettings.ParseDrive(Value()); break;
+                case "--drives": drives = VolumeSettings.Parse(Value()); break;
                 case "--fixture-root": fixture = Full(Value()); break;
                 case "--pipe": pipe = Value(); break;
                 case "--owner-sid": sid = Value(); break;
@@ -36,16 +41,22 @@ public sealed record Options(string Mode, string DataDir, string? FixtureRoot, s
         if (pipe.Length is < 1 or > 100 || pipe.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '_')))
             throw new ArgumentException("通信管道名称无效");
         if (mode == "collect" && fixture is null) throw new ArgumentException("--collect 仅支持隔离测试目录");
-        if (fixture is not null && (!explicitData || mode is "install" or "uninstall" || Accounting.IsWithin(data, fixture) || Accounting.IsWithin(fixture, data)))
+        if (fixture is not null && (!explicitData || mode is "install" or "uninstall" or "configure-drives" || Accounting.IsWithin(data, fixture) || Accounting.IsWithin(fixture, data)))
             throw new ArgumentException("测试必须指定独立于监测目录的数据目录，且不能用于正式安装/卸载");
-        if (fixture is not null && (string.Equals(pipe, "DriveLedger.Control", StringComparison.OrdinalIgnoreCase) || !fixture.StartsWith(@"C:\", StringComparison.OrdinalIgnoreCase)))
-            throw new ArgumentException("测试目录必须在 C 盘，且须指定独立 --pipe");
+        if (fixture is not null && (string.Equals(pipe, "DriveLedger.Control", StringComparison.OrdinalIgnoreCase) ||
+            !char.IsAsciiLetter(fixture[0]) || fixture.Length <= 3 || fixture[1..3] != @":\"))
+            throw new ArgumentException("须指定本地测试目录及独立 --pipe");
+        if (drive.HasValue && mode != "diagnose")
+            throw new ArgumentException("--drive 仅用于诊断。");
+        if ((drives is not null) != (mode == "configure-drives"))
+            throw new ArgumentException("请通过 --configure-drives --drives C,D 指定要监控的盘。");
         if (fixture is null && (sample != 60 || poll != 5 || pipe != "DriveLedger.Control"))
             throw new ArgumentException("短采样间隔和自定义管道仅供测试目录使用");
         if (poll > 60) throw new ArgumentException("日志间隔不能超过 60 秒");
         if (mode == "service" && sid is null) throw new ArgumentException("服务必须指定安装账户 --owner-sid");
         if (sid is not null) ValidateSid(sid);
-        return new(mode, Full(data), fixture, pipe, sid, output, seconds, sample, poll);
+        return new(mode, Full(data), fixture, pipe, sid, output, seconds, sample, poll,
+            drive ?? (fixture is null ? 'C' : char.ToUpperInvariant(fixture[0])), drives);
     }
     static double Number(string value) => double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var n) && double.IsFinite(n) && n >= .1 && n <= 86400 ? n : throw new ArgumentException("时间间隔无效");
     internal static string Full(string path) => Path.IsPathFullyQualified(path) ? Path.GetFullPath(path).TrimEnd('\\') : throw new ArgumentException("必须使用绝对路径");
@@ -57,16 +68,17 @@ public sealed record Options(string Mode, string DataDir, string? FixtureRoot, s
 }
 public static class Viewer
 {
-    public static ReportSnapshot? Read(string directory, DateTimeOffset from, DateTimeOffset to, string? folder = null)
-        => ReadStore(directory, store => store.QueryReport(from, to, folder));
+    public static ReportSnapshot? Read(string directory, DateTimeOffset from, DateTimeOffset to, string? folder = null, char drive = 'C')
+        => ReadStore(directory, drive, store => store.QueryReport(from, to, folder));
     internal static ReportSnapshot? ReadDashboard(string directory, DateTimeOffset from, DateTimeOffset to,
-        string? folder, bool loadFiles, DiskCandle? source) =>
-        ReadStore(directory, store => store.QueryDashboard(from, to, folder, loadFiles, source?.Start, source?.End));
-    internal static ReportSources? ReadSources(string directory, DateTimeOffset from, DateTimeOffset to, string? folder, bool loadFiles) =>
-        ReadStore(directory, store => store.QueryDashboardSources(from, to, folder, loadFiles));
-    static T? ReadStore<T>(string directory, Func<MonitorStore, T> query) where T : class
+        string? folder, bool loadFiles, DiskCandle? source, char drive) =>
+        ReadStore(directory, drive, store => store.QueryDashboard(from, to, folder, loadFiles, source?.Start, source?.End, drive));
+    internal static ReportSources? ReadSources(string directory, DateTimeOffset from, DateTimeOffset to,
+        string? folder, bool loadFiles, char drive) =>
+        ReadStore(directory, drive, store => store.QueryDashboardSources(from, to, folder, loadFiles, drive));
+    static T? ReadStore<T>(string directory, char drive, Func<MonitorStore, T> query) where T : class
     {
-        var path = Path.Combine(Options.Full(directory), "ledger.db");
+        var path = VolumeSettings.DatabasePath(Options.Full(directory), drive);
         if (!File.Exists(path)) return null;
         try { return query(new MonitorStore(path, readOnly: true)); }
         catch (Microsoft.Data.Sqlite.SqliteException error) when (error.SqliteErrorCode is 14 or 8)

@@ -1,12 +1,13 @@
 # C盘空间账本
 
-记录 C 盘实际占用变化，按实际分配空间解释目录与文件增长。查看器为中文普通权限桌面应用，采集由独立 Windows 服务完成。仅支持 Windows x64 / C 盘 NTFS。
+记录所选磁盘卷的实际占用变化，按实际分配空间解释目录与文件增长。查看器为中文普通权限桌面应用，采集由独立 Windows 服务完成。支持 Windows x64 和带盘符的本地固定 NTFS 卷。
 
 ## 安装与日常使用
 
 1. 将完整发布文件夹解压到一个独立目录，双击 `安装.cmd`。安装会请求一次管理员权限。
 2. 默认程序位置 `D:\CDriveSpaceMonitor\App`，数据位置 `D:\CDriveSpaceMonitor\Data`。D 盘不可用时停止，绝不改用 C 盘。
 3. 安装后从桌面“C盘空间账本”打开普通权限界面。服务开机自动采集，安装账户登录后自动启动托盘。
+   默认监控 C 盘。在「设置监控盘」勾选一个或多个盘，保存需要管理员授权，并会重启采集服务。用右上角的盘符切换账本，采集控制也作用于当前选中的盘。
 4. 首次索引先建立基准，已有文件不计为新增。索引期间磁盘采样独立进行。生产默认整盘采样60秒、日志轮询5秒、每天核对一次。
 5. 选择单日或日期区间，查看真实比较起止时间。悬停在蜡烛上可查看该时段内观测到的增加与释放，点击后锁定下方的变化来源。双击进入目录可看直属子目录和文件，使用“上一级”或“整盘目录”返回。点击列标题可排序，选择文件行可查看完整路径和观测信息。
 6. 关闭窗口会隐藏到托盘；托盘右键可退出查看器，采集服务仍继续。暂停、恢复、手动核对需要后台服务可连接。
@@ -49,6 +50,8 @@
 .\DriveLedger.App.exe --service --owner-sid S-1-5-21-ACCOUNT-SID --data-dir C:\owned\data --fixture-root C:\owned\fixture --pipe DriveLedger.Fixture.unique --sample-seconds 1 --poll-seconds 0.5
 ```
 
-`--service` 仅由 SCM 启动。`--collect` 必须指定 C 盘测试目录和非生产管道。生产管道 `DriveLedger.Control`、服务名 `CDriveSpaceMonitor`。不要将 fixture 界面连接生产管道。短间隔仅测试模式允许。
+`--service` 仅由 SCM 启动。`--collect` 必须指定本地固定 NTFS 卷上的测试目录、独立数据目录和非生产管道。C 盘的生产管道为 `DriveLedger.Control`，其他盘例如 D 盘使用 `DriveLedger.Control.D`。服务名为 `CDriveSpaceMonitor`。短间隔仅测试模式允许。
+
+已安装的程序也可通过 `--configure-drives --drives C,D` 更改监控盘。诊断可用 `--diagnose --drive D --output D:\ledger-d-status.json` 读取 D 盘账本。C 盘继续使用原有 `ledger.db`，新增盘分别写入例如 `ledger-D.db`。停用某个盘只停止该盘采集，重新启用时可继续查看原有记录。监控数据所在盘时，数据目录的写入不计入文件变化明细，其占用仍包含在整盘测量中。
 
 尚未测量全 C 首次扫描的耗时、CPU/内存和长期数据库增长；访问受限元数据、系统内部空间、其他数据流及短暂文件可能留在差额。不会读取文件内容、清理用户文件或创建/重置系统 USN 日志。

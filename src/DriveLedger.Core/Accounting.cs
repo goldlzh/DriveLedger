@@ -3,6 +3,12 @@ namespace DriveLedger.Core;
 
 public static class Accounting
 {
+    public static string DriveRoot(char drive)
+    {
+        if (!char.IsAsciiLetter(drive)) throw new ArgumentException("A drive letter between A and Z is required.", nameof(drive));
+        return char.ToUpperInvariant(drive) + @":\";
+    }
+
     public static string NormalizePath(string path)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(path);

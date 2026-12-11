@@ -16,16 +16,75 @@ public static class Installer
     const string Name = "CDriveSpaceMonitor";
     const string Marker = "installed-files.json";
 
-    static bool Elevate(string mode, string sid, string? data = null)
+    static bool Elevate(string mode, string sid, string? data = null, char[]? drives = null)
     {
         if (new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator)) return false;
         var info = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" };
         info.ArgumentList.Add(mode); info.ArgumentList.Add("--owner-sid"); info.ArgumentList.Add(sid);
         if (data is not null) { info.ArgumentList.Add("--data-dir"); info.ArgumentList.Add(data); }
+        if (drives is not null) { info.ArgumentList.Add("--drives"); info.ArgumentList.Add(string.Join(",", drives)); }
         using var child = Process.Start(info) ?? throw new IOException("无法启动安装程序");
         child.WaitForExit();
-        if (child.ExitCode != 0) throw new IOException("安装或卸载未完成");
+        if (child.ExitCode != 0) throw new IOException("需要管理员权限的操作未完成。");
         return true;
+    }
+
+    static bool IsInstalledViewer => string.Equals(Environment.ProcessPath,
+        Path.Combine(AppDir, "DriveLedger.App.exe"), StringComparison.OrdinalIgnoreCase);
+
+    internal static bool CanConfigure(string dataDir)
+    {
+        if (!IsInstalledViewer) return false;
+        try
+        {
+            var receipt = JsonSerializer.Deserialize<InstallSession.Receipt>(File.ReadAllText(Path.Combine(AppDir, Marker)));
+            return string.Equals(receipt?.DataDir, dataDir, StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return false;
+        }
+    }
+
+    internal static void ConfigureDrives(char[] drives)
+    {
+        if (!IsInstalledViewer) throw new IOException("请从已安装的查看器设置监控盘。");
+        var receiptPath = Path.Combine(AppDir, Marker);
+        var receipt = JsonSerializer.Deserialize<InstallSession.Receipt>(File.ReadAllText(receiptPath))
+            ?? throw new IOException("安装记录损坏");
+        Options.ValidateSid(receipt.Sid);
+        var plan = new InstallPlan(AppDir, AppDir, receipt.DataDir, receipt.Sid);
+        InstallSession.ValidateExisting(plan);
+        var previous = VolumeSettings.Read(plan.DataDir);
+        VolumeSettings.Validate(drives, previous);
+        if (Elevate("--configure-drives", receipt.Sid, drives: drives)) return;
+
+        using var service = FindService() ?? throw new IOException("未找到后台采集服务。");
+        EnsureOwnedService();
+        if (previous.SequenceEqual(drives) && service.Status == ServiceControllerStatus.Running) return;
+        var wasRunning = service.Status != ServiceControllerStatus.Stopped;
+        Stop(service);
+        try
+        {
+            VolumeSettings.Save(plan.DataDir, drives);
+            service.Start();
+            service.WaitForStatus(ServiceControllerStatus.Running, TimeSpan.FromSeconds(20));
+        }
+        catch (Exception error)
+        {
+            try
+            {
+                Stop(service);
+                VolumeSettings.Save(plan.DataDir, previous);
+                if (wasRunning) service.Start();
+            }
+            catch (Exception recoveryError)
+            {
+                throw new IOException("应用或恢复监控盘配置失败。请检查后台采集服务。",
+                    new AggregateException(error, recoveryError));
+            }
+            throw;
+        }
     }
 
     public static void Install(Options options)

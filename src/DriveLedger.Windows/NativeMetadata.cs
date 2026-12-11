@@ -128,7 +128,8 @@ public static class NativeMetadata
     }
 
     // Handles, not names, anchor traversal. Each depth owns one bounded native page.
-    public static IEnumerable<FileObservation> Walk(string root, Action<Exception> error, CancellationToken token)
+    public static IEnumerable<FileObservation> Walk(string root, Action<Exception> error, CancellationToken token,
+        string? excludedDirectory = null, string? requiredVolume = null)
     {
         SafeFileHandle? opened = null;
         FileObservation rootItem;
@@ -139,6 +140,8 @@ public static class NativeMetadata
             opened = Open(Path.GetFullPath(root), 1);
             rootItem = Read(opened, root);
             volume = HandleVolume(opened);
+            if (requiredVolume is not null && !string.Equals(volume, requiredVolume, StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Scan root resolved on a different volume.");
         }
         catch (Exception exception) when (exception is Win32Exception or IOException or UnauthorizedAccessException)
         {
@@ -182,6 +185,11 @@ public static class NativeMetadata
                     item = Read(child, root);
                     if (!item.FileId.StartsWith(volume, StringComparison.OrdinalIgnoreCase))
                         throw new IOException("Directory entry resolved outside its anchored volume");
+                    if (excludedDirectory is not null && item.Paths.All(path => Accounting.IsWithin(path, excludedDirectory)))
+                    {
+                        item = null;
+                        continue;
+                    }
                     if (item.IsDirectory && !item.IsReparsePoint)
                     {
                         stack.Push(new DirectoryFrame(child, ownsHandle: true));
